@@ -1,0 +1,11 @@
+MIXR Windows x64
+
+MIXR 原创代码采用 GNU Affero General Public License v3.0，许可全文见下方 AGPL-3.0.txt。
+源代码见 https://github.com/yqz55/MIXR 。第三方组件遵循各自的许可。
+
+本软件采用 EasyTier 项目的隧道和路由核心，许可原文见 EasyTier-LICENSE.txt。
+虚拟网卡使用 WireGuard LLC 的 Wintun 驱动，许可原文见 Wintun-LICENSE.txt。
+按需显示使用 Amyuni Technologies Inc. 的 USB Mobile Monitor 2.0.0.1 驱动。
+完整声明见 modules/Display/Driver/License.txt。原厂驱动可能显示广告页面。
+安装需要在本机确认，并使用管理员权限。首次登记需要有效的个人安装授权。
+个人安装包中的 ticket 属于私人凭据。不要上传到公开仓库或转交他人。

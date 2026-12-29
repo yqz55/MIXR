@@ -1,0 +1,34 @@
+[package]
+name = "mixr-network-service"
+version = "0.5.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+mixr-tunnel = { path = "../mixr-tunnel", default-features = false, features = ["aes-gcm","config-write","tcp-hole-punch"] }
+mixr-routing = { workspace = true, features = ["core"] }
+anyhow.workspace = true
+base64.workspace = true
+serde = { workspace = true, features = ["derive"] }
+serde_json.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "sync", "net", "io-util", "time", "macros", "signal", "process"] }
+rand.workspace = true
+async-trait.workspace = true
+url.workspace = true
+x25519-dalek = { workspace = true, features = ["static_secrets"] }
+if-addrs = "0.16"
+socket2 = { version = "0.6", features = ["all"] }
+sha2.workspace = true
+mixr-auth = { path = "../auth" }
+tokio-rustls.workspace = true
+rustls = {workspace = true, features = ["std","tls12"]}
+zeroize = "1"
+
+[target.'cfg(windows)'.dependencies]
+windows-service = "0.8"
+windows-sys = { version = "0.61", features = [
+"Win32_Foundation","Win32_Security","Win32_Security_Cryptography","Win32_System_LibraryLoader","Win32_System_Threading",
+"Win32_System_SystemInformation","Win32_NetworkManagement_IpHelper","Win32_NetworkManagement_Ndis","Win32_Networking_WinSock"] }

@@ -1,0 +1,37 @@
+# Build outputs, temporary work and installer packages
+/.work/
+**/target/
+/dist/
+*.log
+*.part
+*.rs.bk
+
+# Machine-specific deployment settings and registration data
+/network/auth/deployment/*
+!/network/auth/deployment/example.conf
+*.local
+.env*
+*.pfx
+*.p12
+*.pem
+*.key
+*.ticket
+*.ticket.*
+*.expires
+node.json
+network.json
+mixr-network.json
+slots.json
+slots.lock
+status.json
+*.v1
+credentials.toml
+
+# Local editor / OS files
+/.idea/
+/.vs/
+/.vscode/
+.DS_Store
+Thumbs.db
+Desktop.ini
+__pycache__/

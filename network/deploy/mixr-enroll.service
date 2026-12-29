@@ -1,0 +1,35 @@
+[Unit]
+Description=MIXR private device enrollment
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=mixr-enroll
+Group=mixr-enroll
+StateDirectory=mixr-enroll
+StateDirectoryMode=0700
+RuntimeDirectory=mixr-enroll
+RuntimeDirectoryMode=0750
+Environment=MIXR_PLAN_SOCKET=/run/mixr-enroll/plan.sock
+LoadCredential=network.json:/etc/mixr-network.json
+LoadCredential=cert.pem:/etc/mixr-enroll/cert.pem
+LoadCredential=key.pem:/etc/mixr-enroll/key.pem
+ExecStart=/usr/local/lib/mixr/mixr-enroll serve
+Restart=on-failure
+RestartSec=5
+UMask=0077
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+NoNewPrivileges=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_UNIX AF_NETLINK
+CapabilityBoundingSet=
+LimitNOFILE=256
+MemoryMax=96M
+
+[Install]
+WantedBy=multi-user.target

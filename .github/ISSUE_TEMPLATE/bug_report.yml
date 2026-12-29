@@ -1,0 +1,29 @@
+name: 问题反馈
+description: 报告构建、预览、安装或连接时遇到的问题
+body:
+  - type: markdown
+    attributes:
+      value: |
+        这里的内容会公开。请隐去真实地址和设备信息，不要上传个人包、票据或密钥。
+        如果涉及安全漏洞，请使用[私密报告](https://github.com/yqz55/MIXR/security/advisories/new)。
+  - type: input
+    id: environment
+    attributes:
+      label: 版本与运行环境
+      placeholder: 如 MIXR 0.5.3、Windows 11 x64、桌面预览
+    validations:
+      required: true
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: 复现步骤
+      description: 从哪一页或哪条命令开始，操作到哪一步出现问题？
+    validations:
+      required: true
+  - type: textarea
+    id: outcome
+    attributes:
+      label: 预期与实际结果
+      description: 可以附上脱敏的错误信息或预览模式截图。
+    validations:
+      required: true

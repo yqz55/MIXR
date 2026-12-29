@@ -1,0 +1,26 @@
+[package]
+name = "mixr-desktop"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "MIXR"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+serde_json = "1"
+mixr-core = { path = "../../crates/mixr-core" }
+mixr-runtime = { path = "../../crates/mixr-runtime" }
+mixr-display = { path = "../../crates/mixr-display" }
+mixr-transfer = { path = "../../crates/mixr-transfer" }
+eframe = { version = "0.33", default-features = false, features = ["glow","wgpu","default_fonts"] }
+wgpu = { version = "27.0.1", default-features = false, features=["std","wgsl","dx12"] }
+resvg = { version = "0.45", default-features = false }
+image = { version = "0.25", default-features = false, features = ["png","jpeg"] }
+mixr-media = { path = "../../crates/mixr-media" }
+windows-sys = { version = "0.61", features = ["Win32_UI_Controls_Dialogs","Win32_UI_WindowsAndMessaging","Win32_UI_Shell","Win32_Security","Win32_System_Threading","Win32_System_Time","Win32_System_LibraryLoader","Win32_Graphics_Gdi","Win32_System_SystemInformation","Win32_System_SystemServices"] }

@@ -1,0 +1,55 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  RUSTUP_TOOLCHAIN: 1.95.0
+
+jobs:
+  test:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Windows desktop
+            os: windows-latest
+            manifest: Cargo.toml
+          - name: Windows network
+            os: windows-latest
+            manifest: network/Cargo.toml
+          - name: Linux services
+            os: ubuntu-latest
+            manifest: network/Cargo.toml
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Rust
+        run: rustup toolchain install 1.95.0 --profile minimal --component rustfmt --no-self-update
+      - name: Check formatting
+        run: cargo fmt --manifest-path ${{ matrix.manifest }} --all -- --check
+      - name: Test Windows workspace
+        if: runner.os == 'Windows'
+        run: cargo test --manifest-path ${{ matrix.manifest }} --workspace --locked
+      - name: Build Linux enrollment and relay
+        if: runner.os == 'Linux'
+        run: cargo build --manifest-path network/Cargo.toml --locked -p mixr-enroll -p mixr-network-service
+      - name: Test Linux services
+        if: runner.os == 'Linux'
+        run: cargo test --manifest-path network/Cargo.toml --locked
