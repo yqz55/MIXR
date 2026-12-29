@@ -771,19 +771,19 @@ mod ownership_tests {
             server: identity::RELAY.into(),
         });
         let fingerprint = "A".repeat(64);
-        let legacy = json!({"fingerprint":"54ASnFcSfY2jEGQta0b4v61Vit71txoDyhqUo2Ko1nY="});
-        assert!(matches_owner(&legacy, &fingerprint, &p));
-        for proof in [
-            "wIaJuX9ReaGp+aFzoqdtp2m+LL+byUynuzMpgBRP4t4=",
-            "tyhWU0NARlWAuUP/WBO6tklyQo95ayhXZHt61llyBcQ=",
-            "b6mkeT50yub6yN+xiXKxLqP/jOneJvruAn24C9TINl4=",
-        ] {
-            assert!(matches_owner(
-                &json!({"fingerprint":proof}),
-                &fingerprint,
-                &p
-            ));
+        // The v1 identifier includes the deployment's relay, unlike the v2 record.
+        let proof = |server: &str, owner: &str| {
+            use base64::{Engine, engine::general_purpose::STANDARD};
+            use sha2::{Digest, Sha256};
+            let data = format!("MIXR-test\0{}\0{server}\0{owner}", "x".repeat(32));
+            json!({"fingerprint": STANDARD.encode(Sha256::digest(data.as_bytes()))})
+        };
+        for server in [identity::RELAY, identity::LEGACY_RELAY] {
+            for owner in [&fingerprint, &p.local_address] {
+                assert!(matches_owner(&proof(server, owner), &fingerprint, &p));
+            }
         }
+        let legacy = proof(identity::LEGACY_RELAY, &fingerprint);
         assert!(!matches_owner(&legacy, &"B".repeat(64), &p));
         p.membership.as_mut().unwrap().secret = "different".repeat(4);
         assert!(!matches_owner(&legacy, &fingerprint, &p));
