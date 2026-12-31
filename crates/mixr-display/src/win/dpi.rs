@@ -113,18 +113,24 @@ impl Readback {
             "当前系统不支持按屏缩放"
         );
         let layout = Layout::read()?;
-        let o = layout.verified(plan)?;
-        let monitor = unsafe { MonitorFromPoint(POINT::default(), 0) };
+        let o = layout.verified_output(plan)?;
+        let monitor = unsafe {
+            MonitorFromPoint(
+                POINT {
+                    x: o.position.0,
+                    y: o.position.1,
+                },
+                0,
+            )
+        };
         let mut info = MONITORINFOEXW::default();
         info.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as _;
         ensure!(
-            o.primary()
-                && !o.path.is_empty()
+            !o.path.is_empty()
                 && !monitor.is_null()
                 && unsafe { GetMonitorInfoW(monitor, &raw mut info.monitorInfo) } != 0
-                && info.monitorInfo.dwFlags & 1 != 0
                 && text(&info.szDevice).eq_ignore_ascii_case(&o.gdi),
-            "无法确认主屏幕"
+            "无法确认所选屏幕"
         );
         let s = o.route.sourceInfo;
         let t = o.route.targetInfo;

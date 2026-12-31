@@ -2,15 +2,21 @@ use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 
-pub const SIZES: [&str; 9] = [
+// Candidates only. The temporary output is created on request and Windows
+// must validate and confirm its actual mode before the lease can commit.
+pub const SIZES: [&str; 13] = [
     "3840x2160",
+    "2560x1600",
     "2560x1440",
     "1920x1200",
     "1920x1080",
     "1600x1200",
     "1600x900",
     "1440x900",
+    "1366x768",
     "1360x768",
+    "1280x800",
+    "1280x720",
     "1024x768",
 ];
 pub const SCALES: [i32; 12] = [100, 125, 150, 175, 200, 225, 250, 300, 350, 400, 450, 500];
@@ -119,6 +125,7 @@ pub struct QuickOffer {
     pub before: String,
     pub windows_scale: Option<ScreenScale>,
     pub scale_issue: Option<String>,
+    /// A host-pinned source has no selectable capture indices.
     pub display_count: usize,
     pub alternatives: Option<Vec<VirtualChoice>>,
     pub guidance: Option<String>,
@@ -126,13 +133,12 @@ pub struct QuickOffer {
     pub restore_before: bool,
 }
 impl QuickOffer {
-    /// Select one mode for each resolution. Prefer approved, current, then nearest refresh.
+    /// Prefer permitted physical modes over virtual modes at the same size,
+    /// then the current output and the closest refresh rate.
     pub fn resolutions(&self) -> Result<Vec<ScreenPlan>> {
         let extras = self.alternatives.as_deref().unwrap_or_default();
         ensure!(
-            (1..=128).contains(&self.display_count)
-                && extras.len() <= 7
-                && (1..=512).contains(&self.modes.len()),
+            self.display_count <= 128 && extras.len() <= 7 && (1..=512).contains(&self.modes.len()),
             "无效的显示列表"
         );
         if let Some(scale) = &self.windows_scale {
@@ -168,7 +174,8 @@ impl QuickOffer {
                     std::cmp::Reverse((
                         w * h,
                         w,
-                        out.approved,
+                        out.approved && !out.temporary,
+                        !out.virtual_output,
                         &out.id == primary,
                         std::cmp::Reverse(plan.rate.abs_diff(hz)),
                         plan.rate,
@@ -181,6 +188,16 @@ impl QuickOffer {
         modes.dedup_by(|a, b| a.1.resolution == b.1.resolution);
         Ok(modes.into_iter().map(|m| m.1).collect())
     }
+    pub fn output_for(&self, plan: &ScreenPlan) -> Option<&ScreenOffer> {
+        if self.output.id == plan.id {
+            return Some(&self.output);
+        }
+        self.alternatives
+            .as_deref()?
+            .iter()
+            .find(|alt| alt.output.id == plan.id)
+            .map(|alt| &alt.output)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -188,8 +205,6 @@ impl QuickOffer {
 pub struct QuickChange {
     pub plan: ScreenPlan,
     pub previous: Option<String>,
-    #[serde(default)]
-    pub stream: bool,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase")]
@@ -203,7 +218,25 @@ pub struct ScaleRequest {
     pub token: String,
     pub output: String,
     pub mode: String,
-    pub stream: bool,
     pub expected: i32,
     pub percent: i32,
+}
+
+/// Occupancy comes from the host's live capture sessions, never from the wire.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase", deny_unknown_fields)]
+pub struct ExtendRequest {
+    #[serde(default)]
+    pub occupied: Vec<String>,
+    pub resolution: String,
+    pub scale: Option<i32>,
+}
+
+/// This token stays bound to one output until its stream is released.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct ExtensionGrant {
+    pub token: String,
+    pub plan: ScreenPlan,
+    pub index: usize,
 }

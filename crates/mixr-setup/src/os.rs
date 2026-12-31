@@ -87,15 +87,17 @@ pub fn lock() -> Result<Guard> {
             "此操作需要管理员权限。"
         );
     }
-    let name = utf16(Path::new(r"Global\MIXR.Rust.Setup"));
+    reserve(r"Global\MIXR.Rust.Setup")?.context("已有安装或卸载正在进行。")
+}
+pub(super) fn reserve(name: &str) -> Result<Option<Guard>> {
+    let name = utf16(Path::new(name));
     let h = unsafe { CreateMutexW(ptr::null(), 0, name.as_ptr()) };
     let e = unsafe { GetLastError() };
+    if h.is_null() {
+        return Err(std::io::Error::from_raw_os_error(e as i32).into());
+    }
     let guard = Guard(h);
-    ensure!(
-        !h.is_null() && e != ERROR_ALREADY_EXISTS,
-        "已有安装或卸载正在进行。"
-    );
-    Ok(guard)
+    Ok((e != ERROR_ALREADY_EXISTS).then_some(guard))
 }
 struct Descriptor(PSECURITY_DESCRIPTOR);
 impl Drop for Descriptor {
@@ -297,19 +299,45 @@ fn wait(s: &Service, expected: ServiceState) -> Result<()> {
 }
 pub fn stop(s: &Service, image: NetworkImage) -> Result<bool> {
     verify_service(s, image)?;
-    match s.query_status()?.current_state {
-        ServiceState::Stopped => return Ok(false),
-        ServiceState::StopPending => {}
-        _ => {
-            s.stop()?;
+    let mut state = s.query_status()?.current_state;
+    let was_running = !matches!(state, ServiceState::Stopped | ServiceState::StopPending);
+    let until = Instant::now() + Duration::from_secs(25);
+    let mut requested = false;
+    while state != ServiceState::Stopped {
+        if !requested
+            && !matches!(
+                state,
+                ServiceState::StartPending | ServiceState::StopPending
+            )
+        {
+            verify_service(s, image)?;
+            match s.stop() {
+                Ok(_) => requested = true,
+                Err(windows_service::Error::Winapi(e))
+                    if matches!(e.raw_os_error(), Some(1061 | 1062)) => {}
+                Err(e) => return Err(e.into()),
+            }
         }
+        ensure!(Instant::now() < until, "等待网络服务停止超时");
+        thread::sleep(Duration::from_millis(150));
+        state = s.query_status()?.current_state;
     }
-    wait(s, ServiceState::Stopped)?;
-    Ok(true)
+    Ok(was_running)
 }
 pub fn start(s: &Service, image: NetworkImage) -> Result<()> {
     verify_service(s, image)?;
-    s.start::<&str>(&[])?;
+    match s.query_status()?.current_state {
+        ServiceState::Running => return Ok(()),
+        ServiceState::StartPending => return wait(s, ServiceState::Running),
+        ServiceState::StopPending => wait(s, ServiceState::Stopped)?,
+        _ => {}
+    }
+    verify_service(s, image)?;
+    match s.start::<&str>(&[]) {
+        Ok(()) => {}
+        Err(windows_service::Error::Winapi(e)) if e.raw_os_error() == Some(1056) => {}
+        Err(e) => return Err(e.into()),
+    }
     wait(s, ServiceState::Running)
 }
 fn netsh(args: &[&str], strict: bool) -> Result<()> {

@@ -1,0 +1,145 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="192" height="96" viewBox="0 0 192 96">
+  <defs>
+    <linearGradient id="amber" x2=".32" y2="1">
+      <stop stop-color="#ffe38a"/><stop offset=".58" stop-color="#ffcf54"/><stop offset="1" stop-color="#f9b638"/>
+    </linearGradient>
+    <linearGradient id="sky" x2=".42" y2="1">
+      <stop stop-color="#4fd5ef"/><stop offset=".56" stop-color="#13a7dc"/><stop offset="1" stop-color="#0866bf"/>
+    </linearGradient>
+    <linearGradient id="metal" x2="0" y2="1">
+      <stop stop-color="#cdd7e0"/><stop offset=".54" stop-color="#98a4af"/><stop offset="1" stop-color="#667480"/>
+    </linearGradient>
+    <linearGradient id="pink" x2=".95" y2=".95">
+      <stop stop-color="#ffba55"/><stop offset=".55" stop-color="#f56c7f"/><stop offset="1" stop-color="#a84ed8"/>
+    </linearGradient>
+    <linearGradient id="movie" x2=".7" y2="1">
+      <stop stop-color="#c494fd"/><stop offset=".55" stop-color="#8d6de4"/><stop offset="1" stop-color="#6646bd"/>
+    </linearGradient>
+    <path id="mixr" fill="#f44317" d="M1.1 4.7a3.3 3.3 0 0 1 5.6-2.3L10.5 6c1.3 1.1 2.5 1.4 4 .5L23 .8l-4.8 10c-.5 1.2-1.4 1.6-2.7 1.1L3.4 7.8a3.3 3.3 0 0 1-2.3-3.1ZM22.9 19.3a3.3 3.3 0 0 1-5.6 2.3L13.5 18c-1.3-1.1-2.5-1.4-4-.5L1 23.2l4.8-10c.5-1.2 1.4-1.6 2.7-1.1l12.1 4.1a3.3 3.3 0 0 1 2.3 3.1Z"/>
+    <g id="folder">
+      <path fill="#eca429" d="M1 5.5c0-1.2.8-2 2-2h5.1c.8 0 1.3.3 1.9.8l1.9 1.8h9.2c1.1 0 1.9.8 1.9 2v10.2a2.2 2.2 0 0 1-2.2 2.2H3.2A2.2 2.2 0 0 1 1 18.3Z"/>
+      <path fill="#fff7c1" d="M2.2 7.3h19.6v10H2.2z"/>
+      <path fill="url(#amber)" d="M1 8.4h8l2-1.6c.5-.4.9-.6 1.5-.6H21c1.1 0 2 .8 2 1.9v10.4c0 1.1-.9 2-2 2H3c-1.1 0-2-.9-2-2Z"/>
+      <path fill="none" stroke="#ffedaa" stroke-width=".65" d="M1.5 8.6H9l2.1-1.7c.6-.4.9-.4 1.6-.4h8"/>
+    </g>
+    <g id="drive">
+      <path d="m1 15 3.1-7.3a2 2 0 0 1 2-1.3h12c1 0 1.6.5 2 1.4l3 7.2v3.3H1Z" fill="url(#metal)"/>
+      <rect x="1" y="14" width="22" height="5.5" rx="1.2" fill="#4b5961"/>
+      <rect x="2.2" y="15.2" width="19.6" height="2.5" rx=".7" fill="#78868e"/>
+      <circle cx="19" cy="16.5" r="1.1" fill="#94f995"/>
+    </g>
+    <g id="page">
+      <path d="M5 1.6h9.6L20 7.1v14.3c0 .6-.5 1.1-1.1 1.1H5c-.6 0-1.1-.5-1.1-1.1V2.7c0-.6.5-1.1 1.1-1.1Z" stroke="#939da8" fill="#fcfdff"/>
+      <path stroke="#939da8" fill="#e0e9ef" d="M14.4 1.7v5.6h5.4"/>
+    </g>
+    <g id="app">
+      <rect x="1.5" y="3.5" width="21" height="17" rx="2" stroke="#a2afbb" fill="#fcfeff"/>
+      <path fill="#3897eb" d="M1 7V5c0-1.2.8-2 2-2h18c1.2 0 2 .8 2 2v2Z"/>
+    </g>
+    <g id="link">
+      <rect x="1" y="12" width="11" height="11" rx="1.2" fill="#fff" stroke="#95a6bb" stroke-width=".8"/>
+      <path fill="#2f71c0" d="m2 21 1-4.1L5.4 15 4 13.8h6v5.7l-1.8-1.8C5 17.7 3.8 19.6 2 21Z"/>
+    </g>
+  </defs>
+
+  <!-- 0–7: This PC, system drive, drive, desktop, documents, downloads, pictures, videos. -->
+  <g>
+    <path d="M10 16h4v4h3v1.2H7V20h3z" fill="#788996"/>
+    <rect x="1.2" y="3.4" width="21.6" height="14.8" rx="1.5" fill="url(#metal)"/>
+    <rect x="2.2" y="4.3" width="19.6" height="12.3" rx=".8" fill="url(#sky)"/>
+  </g>
+  <g transform="translate(24 0)">
+    <use xlink:href="#drive"/>
+    <path fill="#008ee4" stroke="#f4fbff" stroke-width=".65" d="M2 3h5v5H2zM7 3h5v5H7zM2 8h5v5H2zM7 8h5v5H7z"/>
+  </g>
+  <use xlink:href="#drive" x="48"/>
+  <g transform="translate(72 0)">
+    <rect x="1" y="3" width="22" height="17.8" rx="1.7" fill="url(#sky)"/>
+    <path d="M1 18.7h22" stroke="#174779" stroke-width="1.1"/>
+    <path d="M3 5h2v2H3zm0 4h2v2H3zM3 19h2v1H3z" fill="#e4f9fd"/>
+  </g>
+  <g transform="translate(96 0)">
+    <rect x="4" y="1" width="16" height="22" rx="1.8" fill="#82a8ce"/>
+    <path fill="#edf7ff" d="M7 5h4v4H7zm5 0h5v1.3h-5zm0 2.7h5V9h-5zM7 11h10v1.4H7zm0 3h10v1.4H7zm0 3h7v1.4H7z"/>
+  </g>
+  <g transform="translate(120 0)">
+    <path d="M12 2.4v14.2M6 11l6 6 6-6" stroke="#079eaa" fill="none" stroke-linejoin="round" stroke-linecap="round" stroke-width="2.3"/>
+    <rect x="3" y="19.5" width="18" height="2.2" rx="1.1" fill="#1885ba"/>
+  </g>
+  <g transform="translate(144 0)">
+    <rect x="1.7" y="2.8" width="20.6" height="18.4" rx="3" fill="url(#sky)"/>
+    <circle cx="8" cy="8" r="2.1" fill="#fff3aa"/>
+    <path d="m2 18 5-6 4 4 5-7 6 8v1.5a2.7 2.7 0 0 1-2.7 2.7H4.7A2.7 2.7 0 0 1 2 18Z" fill="#caeeff"/>
+    <path d="m6 21.2 9-8.6 7 6.3a2.7 2.7 0 0 1-2.7 2.3Z" fill="#1368b5"/>
+  </g>
+  <g transform="translate(168 0)">
+    <rect x="2.5" y="3" width="19" height="18" rx="3.8" fill="url(#movie)"/>
+    <path fill="#fff" d="M9 7.7v8.6l7.4-4.3Z"/>
+  </g>
+
+  <!-- 8–13: music, folder, MIXR, generic file, text, large drop target. -->
+  <g transform="translate(0 24)">
+    <circle cx="12" cy="12" r="10.9" fill="url(#pink)"/>
+    <path fill="white" d="M11.3 5.2 17 7v2.8l-4-1.2v6.2c0 4.8-6 4.6-6 1.1 0-1.9 2.2-2.9 4.3-2.5z"/>
+  </g>
+  <use xlink:href="#folder" x="24" y="24"/>
+  <use xlink:href="#mixr" x="48" y="24"/>
+  <use xlink:href="#page" x="72" y="24"/>
+  <g transform="translate(96 24)">
+    <use xlink:href="#page"/>
+    <path stroke="#93a4af" d="M7 9.4h10M7 12h10M7 14.6h10M7 17.2h7"/>
+  </g>
+  <g transform="translate(120 24)">
+    <use xlink:href="#folder" transform="scale(2.7)"/>
+    <circle cx="54" cy="51" r="16" fill="#1673cc" stroke="#ecf5ff" stroke-width="2"/>
+    <path d="M54 54V42m-6 6 6-6 6 6M46 54v4.4c0 .9.7 1.6 1.6 1.6h12.8c.9 0 1.6-.7 1.6-1.6V54" fill="none" stroke="white" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round"/>
+  </g>
+
+  <!-- 16–20: PDF, archive, application, shortcut, code. -->
+  <g transform="translate(0 48)">
+    <use xlink:href="#page"/>
+    <rect x="1.7" y="10.2" width="19" height="9" rx="1.6" fill="#d9453f"/>
+    <path d="M5 17.2v-5h1.6a1.4 1.4 0 0 1 0 2.8H5m5-2.8v5h1.3c2.5 0 2.5-5 0-5zm5 5v-5h3m-3 2.5h2.4" stroke="white" stroke-width="1.1" fill="none"/>
+  </g>
+  <g transform="translate(24 48)">
+    <use xlink:href="#folder"/>
+    <path fill="#f4edce" d="M13 6h4v14.5h-4z"/>
+    <path fill="none" stroke="#927842" stroke-width="1.8" stroke-dasharray="1.6 1.6" d="M14.1 6v14.5M15.9 7.6v13"/>
+    <path fill="#9a824e" d="M12.3 7h5.4v6h-5.4z"/><path fill="#ffedb9" d="M13.7 8h2.6v3.4h-2.6z"/>
+  </g>
+  <g transform="translate(48 48)">
+    <use xlink:href="#app"/>
+    <path d="M4 9h6v9H4zm8 0h7v2h-7zm0 4h5v1.2h-5z" fill="#9ec9ee"/>
+  </g>
+  <g transform="translate(72 48)">
+    <use xlink:href="#app"/><use xlink:href="#link"/>
+  </g>
+  <g transform="translate(96 48)">
+    <use xlink:href="#page"/>
+    <path d="m8.8 11-3 3 3 3m6-6 3 3-3 3m-1.8-7-2.5 8" stroke="#8058b6" fill="none" stroke-width="1.6"/>
+  </g>
+
+  <!-- 24–28: document, spreadsheet, presentation, MIXR application and shortcut. -->
+  <g transform="translate(0 72)">
+    <use xlink:href="#page"/>
+    <rect x="1.4" y="8" width="14" height="13" rx="1.4" fill="#2166be"/>
+    <path d="m4 11 2 7 2.4-7 2.3 7 2-7" stroke="white" stroke-linejoin="round" fill="none" stroke-width="1.6"/>
+  </g>
+  <g transform="translate(24 72)">
+    <use xlink:href="#page"/>
+    <rect x="1.4" y="8" width="14" height="13" rx="1.4" fill="#178257"/>
+    <path d="m5.6 11 5.6 7m-5.6 0 5.6-7" stroke="white" stroke-width="1.8"/>
+  </g>
+  <g transform="translate(48 72)">
+    <use xlink:href="#page"/>
+    <rect x="1.4" y="8" width="14" height="13" rx="1.4" fill="#ce562e"/>
+    <path d="M6.4 18.5v-7.6h2.5a2.1 2.1 0 0 1 0 4.2H6.4" fill="none" stroke="white" stroke-width="1.7"/>
+  </g>
+  <g transform="translate(72 72)">
+    <use xlink:href="#app"/>
+    <use xlink:href="#mixr" transform="translate(7 8.3) scale(.438)"/>
+  </g>
+  <g transform="translate(96 72)">
+    <use xlink:href="#mixr" transform="translate(2 1) scale(.875)"/><use xlink:href="#link"/>
+  </g>
+</svg>

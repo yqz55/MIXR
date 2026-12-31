@@ -1,6 +1,6 @@
 //! Framing, per-session codecs, input and optional authenticated video datagrams.
 mod wire;
-pub use wire::{CHUNK_BYTES, Frame, Op};
+pub use wire::{CHUNK_BYTES, Frame, MAX_CURSOR_EDGE, Op};
 mod input;
 pub use input::Input;
 mod audio;

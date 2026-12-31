@@ -1,5 +1,11 @@
 // Figma components, keyed by layer name.
 pub const GLYPHS: &[(&str, &[u8])] = &[
+    ("PencilLine",br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" stroke="black" fill="none" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.75"><path d="M3 21l1-5L16.7 3.3a2.83 2.83 0 0 1 4 4L8 20z M14.5 5.5l4 4 M13 21h8"/></svg>"#),
+    ("Star",br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24"><path d="M12 2 15 8.5 22 9.3 16.8 14.2 18.2 21.3 12 17.7 5.8 21.3 7.2 14.2 2 9.3 9 8.5Z" stroke="black" stroke-linejoin="round" stroke-width="1.8" fill="none"/></svg>"#),
+    ("StarFilled",br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24"><path d="M12 2 15 8.5 22 9.3 16.8 14.2 18.2 21.3 12 17.7 5.8 21.3 7.2 14.2 2 9.3 9 8.5Z" stroke="black" stroke-linejoin="round" stroke-width="1.8"/></svg>"#),
+    ("Mic",br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" stroke="black" fill="none" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.75"><path d="M9 5a3 3 0 1 1 6 0v7a3 3 0 1 1-6 0z M5 10v2a7 7 0 0 0 14 0v-2 M12 19v3"/></svg>"#),
+    ("MicOff",br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" stroke="black" fill="none" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.75"><path d="M3 3l18 18 M9 9v3a3 3 0 0 0 5.15 2.1 M15 9V5a3 3 0 0 0-5.91-.7 M5 10v2a7 7 0 0 0 12 4.9 M19 10v2q0 .62-.1 1.15 M12 19v3"/></svg>"#),
+    ("VolumeX",br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" stroke="black" fill="none" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.75"><path d="M11 4 5 9H2v6h3l6 5z M16 9l6 6 M22 9l-6 6"/></svg>"#),
     (
         "Grip",
         include_bytes!("../../../assets/figma/cdc69047f63aa988.svg"),
@@ -158,6 +164,11 @@ pub const GLYPHS: &[(&str, &[u8])] = &[
     ),
     (
         "Mark",
+        include_bytes!("../../../assets/figma/51da87584a5214cc.svg"),
+    ),
+    // Monochrome in the floating control. Art uses only the SVG's alpha here.
+    (
+        "FloatingMark",
         include_bytes!("../../../assets/figma/51da87584a5214cc.svg"),
     ),
     (

@@ -16,11 +16,13 @@ pub const NETWORK: &str = "modules/Network/MIXR.NetworkService.exe";
 pub const BROKER: &str = "modules/Display/MIXR.DisplayLease.exe";
 pub const TUN: &str = "modules/Network/wintun.dll";
 pub const DRIVERS: &str = "modules/Display/Driver";
-pub(super) const FILES: [&str; 12] = [
+pub(super) const FILES: [&str; 14] = [
     "MIXR.exe",
+    "MIXR.Codecs.dll",
     NETWORK,
     TUN,
     BROKER,
+    crate::cable_package::ARCHIVE,
     "modules/Display/Driver/usbmmIdd.inf",
     "modules/Display/Driver/usbmmidd.cat",
     "modules/Display/Driver/Win32/usbmmIdd.dll",

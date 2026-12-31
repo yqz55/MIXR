@@ -1,92 +1,153 @@
 use crate::*;
-use mixr_display::{QuickChange, QuickGrant, QuickOffer, ScaleRequest, ScreenPlan, ScreenScale};
-use mixr_media::Input;
-use std::collections::VecDeque;
+use mixr_display::{QuickOffer, ScreenPlan};
+mod aspect;
+mod cursor;
+mod display;
+mod extension;
+mod native_input;
+mod strip;
+mod surface;
+mod workspace;
+use std::{collections::VecDeque, rc::Rc};
 mod controls;
-mod span;
+mod floating;
+mod metrics;
+mod underlay;
+pub(crate) const SESSION_TITLE: &str = "MIXR · 远程会话";
+pub(crate) const TITLE_HEIGHT: f32 = 42.;
+const TITLE_MID: f32 = 21.;
+
+pub(crate) const SESSION_MIN: [f32; 2] = [430., 270.];
+
+pub use workspace::Workspace;
 
 #[derive(Default)]
-pub struct Workspace {
+struct Window {
+    id: u64,
+    hwnd: usize,
+    strip: strip::Strip,
+    position: Option<Pos2>,
+    initial_size: Option<Vec2>,
+    aspect: aspect::Binding,
     tabs: Vec<Tab>,
     active: usize,
-    pub focus: bool,
     preview_fullscreen: bool,
-    floating: Vec2,
-    span: Option<span::Span>,
+    square_corners: bool,
+    floating: floating::Launcher,
 }
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Menu {
     Control,
     Screen,
-    Scale,
     Sizes,
     Quality,
-    Game,
-    Remote,
+    Features,
     Pointer,
-    Metrics,
+    Sound,
+    Volume,
+}
+enum ControlAction {
+    None,
+    Files,
+    ExitFullscreen,
+    Disconnect,
 }
 struct Tab {
+    id: u64,
+    number: usize,
+    extension: bool,
+    creating: Option<extension::Request>,
+    multiple: bool,
     device: Device,
-    kind: Kind,
-    session: Option<Session>,
+    session: Option<Rc<Session>>,
     runtime: Option<Runtime>,
     live: bool,
+    selected: bool,
+    foreground: Option<bool>,
     focused: bool,
     rights: i32,
     message: String,
     started: Instant,
     texture: Option<TextureHandle>,
     size: Vec2,
-    frames: VecDeque<Instant>,
     bitrate: Option<f64>,
+    datagram: Option<bool>,
+    frame_ms: Option<u32>,
+    video_loss: Option<f64>,
     latency: VecDeque<u32>,
-    audio: bool,
-    clipboard: bool,
     relative: bool,
-    fill: bool,
-    follow: bool,
     menu: Option<Menu>,
+    hover: Option<(Menu, Instant)>,
+    sound: controls::Sound,
+    underlay: underlay::Underlay,
     offer: Option<QuickOffer>,
+    screen: display::Controller,
     plan: Option<ScreenPlan>,
     ticket: Option<String>,
     pending: Option<(ScreenPlan, String)>,
     renewal: Instant,
-    cursor: Option<mixr_transfer::records::CursorPosition>,
-    modifiers: [bool; 3],
+    binding: Option<cursor::CursorBinding>,
+    pointer: cursor::Pointer,
+    native: native_input::NativeInput,
+    surface: surface::Surface,
+    latest: Option<mixr_media::Picture>,
+    fps: u32,
+    display: Option<i32>,
     draft: Device,
 }
 impl Tab {
-    fn new(s: &Store, d: Device, k: Kind) -> Self {
-        let session = s.runtime.as_ref().map(|r| r.connect(d.clone(), k));
+    fn new(s: &Store, d: Device) -> Self {
+        let mut tab = Self::idle(s, d);
+        tab.session = s
+            .runtime
+            .as_ref()
+            .map(|r| Rc::new(r.connect(tab.device.clone(), Kind::Playback)));
+        tab
+    }
+    fn idle(s: &Store, d: Device) -> Self {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT_ID: AtomicU64 = AtomicU64::new(1);
         Self {
+            id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
+            number: 1,
+            extension: false,
+            creating: None,
+            multiple: false,
             device: d.clone(),
-            kind: k,
-            session,
+            session: None,
             runtime: s.runtime.clone(),
             live: s.preview,
+            selected: false,
+            foreground: None,
             focused: false,
-            rights: 0,
+            rights: if s.preview { rights::ALL } else { 0 },
             message: String::new(),
             started: Instant::now(),
             texture: None,
-            size: vec2(1920., 1080.),
-            frames: VecDeque::new(),
+            size: Vec2::ZERO,
             bitrate: None,
+            datagram: None,
+            frame_ms: None,
+            video_loss: None,
             latency: VecDeque::new(),
-            audio: true,
-            clipboard: k == Kind::Desktop,
             relative: false,
-            fill: false,
-            follow: true,
             menu: None,
+            hover: None,
+            sound: controls::Sound::new(s.preview),
+            underlay: Default::default(),
             offer: None,
+            screen: Default::default(),
             plan: None,
             ticket: None,
             pending: None,
             renewal: Instant::now(),
-            cursor: None,
-            modifiers: [false; 3],
+            binding: None,
+            pointer: Default::default(),
+            native: Default::default(),
+            surface: Default::default(),
+            latest: None,
+            fps: 0,
+            display: None,
             draft: d,
         }
     }
@@ -98,18 +159,73 @@ impl Tab {
     fn control(&self, name: &str, arg: String) {
         self.send(Command::Control(name.into(), arg));
     }
+    fn apply_quality(&mut self, d: &Device) {
+        self.send(Command::Quality(Box::new(d.clone())));
+    }
+    // Only display 1 owns the device defaults. Changes on extra displays
+    // stay with the tab, including when it moves to another window.
+    fn save_setting(&self, s: &mut Store, edit: impl FnOnce(&mut Device)) -> bool {
+        self.number != 1 || s.change(&self.device, edit)
+    }
+    fn feature(&mut self, s: &mut Store, flag: i32, enabled: bool) {
+        let edit = |d: &mut Device| match flag {
+            rights::KEYBOARD => d.keyboard_enabled = enabled,
+            rights::CLIPBOARD => d.clipboard_enabled = enabled,
+            rights::AUDIO => d.audio_enabled = enabled,
+            rights::GAMEPAD => d.gamepad_enabled = enabled,
+            _ => unreachable!(),
+        };
+        if self.rights & flag == 0 || !self.save_setting(s, edit) {
+            return;
+        }
+        edit(&mut self.device);
+        if flag == rights::AUDIO && !enabled {
+            self.sound.listen_only(false);
+        }
+        if !self.device.keyboard_enabled {
+            self.focus(false);
+        }
+        self.send(Command::Enabled(self.device.enabled()));
+    }
+    fn foreground(&mut self, on: bool) {
+        if !on {
+            self.binding = None;
+            self.focus(false);
+        }
+        if self.foreground != Some(on) {
+            self.foreground = Some(on);
+            self.send(Command::Foreground(on));
+        }
+    }
+    fn select(&mut self, selected: bool) {
+        if self.selected == selected {
+            return;
+        }
+        if !selected {
+            self.foreground(false);
+            self.menu = None;
+            self.hover = None;
+            self.sound.microphone(false);
+            self.sound.listen_only(false);
+        }
+        self.selected = selected;
+        self.send(Command::Selected(selected));
+    }
     fn focus(&mut self, on: bool) {
+        let on = on
+            && self.foreground == Some(true)
+            && self.device.keyboard_enabled
+            && self.rights & rights::KEYBOARD != 0;
         if self.focused != on {
             self.focused = on;
             self.send(Command::Focus(on));
             if !on {
-                self.modifiers = [false; 3];
+                self.native.reset();
                 self.relative = false;
             }
         }
     }
-    fn release(&mut self) {
-        self.focus(false);
+    fn release_screen(&mut self) {
         let active = self.ticket.take();
         let pending = self.pending.take();
         if let Some(rt) = self.runtime.clone()
@@ -117,7 +233,10 @@ impl Tab {
         {
             let d = self.device.clone();
             std::thread::spawn(move || {
-                for token in [pending.map(|(_, token)| token), active]
+                let pending = pending
+                    .map(|(_, token)| token)
+                    .filter(|t| Some(t) != active.as_ref());
+                for token in [pending, active]
                     .into_iter()
                     .flatten()
                     .filter(|s| !s.is_empty())
@@ -128,76 +247,33 @@ impl Tab {
         }
         self.plan = None;
         self.offer = None;
+        self.screen = Default::default();
+        if matches!(self.menu, Some(Menu::Screen | Menu::Sizes)) {
+            self.menu = None;
+        }
+    }
+    fn release(&mut self) {
+        self.creating = None;
+        self.sound.reset();
+        self.underlay = Default::default();
+        self.foreground(false);
+        // A connected extension belongs to the host's playback visitor.
+        // Let it handle the final input release / lock-on-leave before
+        // unplugging. An unused grant still needs an explicit super-end.
+        if self.extension && self.live {
+            self.pending = None;
+            self.ticket = None;
+        }
+        self.release_screen();
         self.live = false;
+        self.surface = Default::default();
+        self.latest = None;
         self.session = None;
         self.texture = None;
         self.menu = None;
     }
-    fn reconnect(&mut self, s: &Store, k: Kind) {
-        self.release();
-        *self = Self::new(s, self.device.clone(), k);
-    }
-    fn read_screens(&self) {
-        let prefix = if self.kind == Kind::Playback {
-            "s"
-        } else {
-            "d"
-        };
-        self.control(
-            "super-choices",
-            format!("{prefix}{}", self.ticket.as_deref().unwrap_or_default()),
-        );
-    }
-    fn reply(&mut self, action: &str, body: &str) -> anyhow::Result<()> {
-        match action {
-            "super-choices" => {
-                let offer: QuickOffer = serde_json::from_str(body)?;
-                offer.resolutions()?;
-                self.offer = Some(offer);
-            }
-            "super-direct" => {
-                let grant: QuickGrant = serde_json::from_str(body)?;
-                anyhow::ensure!(
-                    grant.token.len() == 44 && self.pending.is_some(),
-                    "无效显示授权"
-                );
-                self.pending.as_mut().unwrap().1 = grant.token.clone();
-                self.control(
-                    if grant.in_place {
-                        "super-live"
-                    } else {
-                        "super-commit"
-                    },
-                    grant.token,
-                );
-            }
-            "super-live" | "super-commit" => {
-                if let Some((plan, token)) = self.pending.take() {
-                    self.plan = Some(plan);
-                    self.ticket = Some(token.clone());
-                    self.renewal = Instant::now();
-                    self.control("super-pulse", token);
-                    self.read_screens();
-                }
-            }
-            "super-end" => {
-                self.ticket = None;
-                self.plan = None;
-                self.offer = None;
-                self.read_screens();
-            }
-            "super-dpi" => {
-                let scale: ScreenScale = serde_json::from_str(body)?;
-                scale.offset(scale.current)?;
-                if let Some(o) = &mut self.offer {
-                    o.windows_scale = Some(scale);
-                }
-            }
-            _ => {}
-        }
-        Ok(())
-    }
-    fn poll(&mut self, ctx: &Context) {
+    fn poll(&mut self, s: &mut Store) {
+        self.poll_extension();
         for _ in 0..64 {
             let Some(e) = self.session.as_ref().and_then(|s| s.poll()) else {
                 break;
@@ -207,22 +283,38 @@ impl Tab {
                     self.live = true;
                     self.message.clear();
                     self.started = Instant::now();
+                    if self.extension {
+                        self.read_screens();
+                    }
                 }
                 SessionEvent::Picture(p) => {
-                    let img = ColorImage::from_rgba_unmultiplied(
-                        [p.width as usize, p.height as usize],
-                        &p.rgba,
-                    );
                     self.size = vec2(p.width as f32, p.height as f32);
-                    if let Some(texture) = &mut self.texture {
-                        texture.set(img, TextureOptions::LINEAR);
-                    } else {
-                        self.texture = Some(ctx.load_texture("video", img, TextureOptions::LINEAR));
-                    }
-                    self.frames.push_back(Instant::now());
+                    self.latest = Some(p);
                     break;
                 }
-                SessionEvent::Bitrate(mbps) => self.bitrate = Some(mbps),
+                SessionEvent::Configured(d) => {
+                    dialogs::copy_quality(&mut self.device, &d);
+                    if !self.save_setting(s, |v| dialogs::copy_quality(v, &d)) {
+                        self.message = s.notice.clone();
+                    }
+                }
+                SessionEvent::Display(i) => self.display_changed(i),
+                SessionEvent::FrameRate { fps, frame_ms } => {
+                    self.fps = fps;
+                    self.frame_ms = frame_ms;
+                }
+                SessionEvent::Bitrate {
+                    mbps,
+                    datagram,
+                    loss,
+                } => {
+                    self.bitrate = Some(mbps);
+                    self.datagram = Some(datagram);
+                    self.video_loss = loss;
+                }
+                SessionEvent::OutputVolume { level, muted } => self.sound.report(level, muted),
+                SessionEvent::Microphone(on) => self.sound.microphone(on),
+                SessionEvent::ListenOnly(on) => self.sound.listen_only(on),
                 SessionEvent::Latency(ms) => {
                     self.latency.push_back(ms);
                     if self.latency.len() > 6 {
@@ -230,12 +322,21 @@ impl Tab {
                     }
                 }
                 SessionEvent::Cursor(c) => {
-                    self.cursor = Some(c);
+                    self.native.signal(c.mixr_game_lock);
+                    if !self.device.remote_pointer || c.mixr_image.is_some() {
+                        self.pointer.update(&c);
+                    }
                 }
                 SessionEvent::Rights(rights) => {
                     self.rights = rights;
-                    if rights & 1 == 0 {
+                    if rights & rights::AUDIO == 0 {
+                        self.sound.reset();
+                    }
+                    if rights & rights::KEYBOARD == 0 {
                         self.focus(false);
+                    }
+                    if rights & rights::DISPLAY == 0 {
+                        self.release_screen();
                     }
                 }
                 SessionEvent::Reply(action, data) => {
@@ -243,14 +344,7 @@ impl Tab {
                         self.message = e.to_string();
                     }
                 }
-                SessionEvent::Error(e) => {
-                    self.message = e;
-                    if let Some((_, token)) = self.pending.take()
-                        && !token.is_empty()
-                    {
-                        self.control("super-end", token);
-                    }
-                }
+                SessionEvent::Error(e) => self.message = e,
                 SessionEvent::Closed => {
                     self.release();
                     break;
@@ -258,96 +352,59 @@ impl Tab {
                 _ => {}
             }
         }
-        while self
-            .frames
-            .front()
-            .is_some_and(|ts| ts.elapsed() > Duration::from_secs(1))
+        if !self.live && self.session.is_some() && self.started.elapsed() >= Duration::from_secs(20)
         {
-            self.frames.pop_front();
+            self.release();
+            self.message = "等待串流首帧超时，请检查主机显示器和画质设置。".into();
         }
-        if self.live && self.ticket.is_some() && self.renewal.elapsed() > Duration::from_secs(8) {
+        if self.live
+            && !self.screen_busy()
+            && self.ticket.is_some()
+            && self.renewal.elapsed() > Duration::from_secs(8)
+        {
             self.renewal = Instant::now();
             self.control("super-pulse", self.ticket.clone().unwrap());
         }
     }
-    fn input(&mut self, ctx: &Context, image: Rect) {
-        if !self.focused || self.rights & 1 == 0 {
-            return;
-        }
-        if self.cursor.as_ref().is_some_and(|c| c.mixr_game_lock)
-            && ctx.input(|i| i.pointer.primary_pressed())
+    fn input(&mut self, ctx: &Context, image: Rect, area: Rect, interacting: bool) {
+        if self.focused
+            && let Some(session) = &self.session
         {
-            self.relative = true;
+            self.relative = self
+                .native
+                .process(ctx, image, area, session)
+                .unwrap_or_else(|_| {
+                    self.message =
+                        "无法锁定游戏鼠标，已恢复普通指针。请聚焦画面后按 F8 重试。".into();
+                    false
+                });
         }
-        if ctx.input(|i| i.key_pressed(Key::F8)) {
-            self.relative = !self.relative;
-        }
-        ctx.send_viewport_cmd(ViewportCommand::CursorGrab(if self.relative {
-            CursorGrab::Confined
-        } else {
-            CursorGrab::None
-        }));
-        if self.relative || self.device.remote_pointer {
-            ctx.set_cursor_icon(CursorIcon::None);
-        }
-        let (mods, events) = ctx.input(|i| (i.modifiers, i.events.clone()));
-        let next = [mods.ctrl, mods.shift, mods.alt];
-        for (i, key) in [17, 16, 18].into_iter().enumerate() {
-            if self.modifiers[i] != next[i] {
-                self.send(Command::Input(Input::Key(key, false, next[i])));
-            }
-        }
-        self.modifiers = next;
-        for e in events {
-            let input = match e {
-                Event::PointerMoved(p) if !self.relative && image.contains(p) => {
-                    let f = (p - image.min) / image.size();
-                    Input::Absolute((f.x * 32767.) as i16, (f.y * 32767.) as i16)
-                }
-                Event::MouseMoved(delta) if self.relative => {
-                    Input::Relative(delta.x as i16, delta.y as i16)
-                }
-                Event::PointerButton {
-                    pos,
-                    button,
-                    pressed,
-                    ..
-                } if !pressed || image.contains(pos) => {
-                    let code = match button {
-                        PointerButton::Primary => 1,
-                        PointerButton::Middle => 2,
-                        PointerButton::Secondary => 3,
-                        PointerButton::Extra1 => 4,
-                        PointerButton::Extra2 => 5,
-                    };
-                    Input::Button(code, pressed)
-                }
-                Event::MouseWheel { delta, unit, .. } => {
-                    let horizontal = delta.x.abs() > delta.y.abs();
-                    let multiplier = if unit == MouseWheelUnit::Point {
-                        3.
-                    } else {
-                        120.
-                    };
-                    Input::Wheel(
-                        ((if horizontal { delta.x } else { delta.y }) * multiplier) as i16,
-                        horizontal,
-                    )
-                }
-                Event::Key {
-                    key,
-                    physical_key,
-                    pressed,
-                    ..
-                } if key != Key::F8 => {
-                    let Some(v) = virtual_key(physical_key.unwrap_or(key)) else {
-                        continue;
-                    };
-                    Input::Key(v, matches!(v, 33..=46), pressed)
-                }
-                _ => continue,
+        // Cursor ownership is independent of permission to send keyboard/mouse events.
+        if interacting && self.session.is_some() {
+            let cursor = if self.relative || self.device.remote_pointer {
+                0
+            } else {
+                let scale = cursor::picture_scale(image, self.size, ctx.pixels_per_point());
+                self.pointer.scaled_handle(scale, &mut self.binding)
             };
-            self.send(Command::Input(input));
+            cursor::CursorBinding::update(&mut self.binding, cursor);
+            if self.binding.is_none() && cursor == 0 {
+                ctx.set_cursor_icon(CursorIcon::None);
+            }
+        } else {
+            self.binding = None;
+        }
+    }
+    fn upload_fallback(&mut self, ctx: &Context) {
+        let Some(pic) = self.latest.take() else {
+            return;
+        };
+        let size = [pic.width as usize, pic.height as usize];
+        let img = ColorImage::from_rgba_unmultiplied(size, &pic.into_sdr());
+        if let Some(texture) = &mut self.texture {
+            texture.set(img, TextureOptions::LINEAR);
+        } else {
+            self.texture = Some(ctx.load_texture("video", img, TextureOptions::LINEAR));
         }
     }
 }
@@ -356,181 +413,84 @@ impl Drop for Tab {
         self.release();
     }
 }
-fn virtual_key(k: Key) -> Option<u8> {
-    use Key::*;
-    Some(match k {
-        Backspace => 8,
-        Tab => 9,
-        Enter => 13,
-        Escape => 27,
-        Space => 32,
-        PageUp => 33,
-        PageDown => 34,
-        End => 35,
-        Home => 36,
-        ArrowLeft => 37,
-        ArrowUp => 38,
-        ArrowRight => 39,
-        ArrowDown => 40,
-        Insert => 45,
-        Delete => 46,
-        Semicolon => 186,
-        Plus | Equals => 187,
-        Comma => 188,
-        Minus => 189,
-        Period => 190,
-        Slash => 191,
-        Backtick => 192,
-        OpenBracket => 219,
-        Backslash => 220,
-        CloseBracket => 221,
-        Quote => 222,
-        _ => {
-            let name = format!("{k:?}");
-            if name.len() == 1 && name.as_bytes()[0].is_ascii_uppercase() {
-                name.as_bytes()[0]
-            } else if let Some(n) = name.strip_prefix("Num") {
-                48 + n.parse::<u8>().ok()?
-            } else if let Some(n) = name.strip_prefix('F') {
-                111 + n.parse::<u8>().ok()?
-            } else {
-                return None;
-            }
-        }
-    })
+#[derive(Default)]
+enum Action {
+    #[default]
+    None,
+    Select(usize),
+    Close(usize),
+    CloseWindow,
+    Add,
+    Reconnect,
+    Files,
 }
-impl Workspace {
-    pub fn has(&self, d: Option<&Device>) -> bool {
-        self.tabs
-            .iter()
-            .any(|tab| d.is_none_or(|v| same(&tab.device, v)))
-    }
-    pub fn active_name(&self) -> Option<String> {
-        self.tabs
-            .get(self.active)
-            .map(|v| format!("{}   ·   {}", v.device.name, v.device.address))
-    }
-    pub fn is_open(&self) -> bool {
-        !self.tabs.is_empty()
-    }
-    pub fn close_active(&mut self) {
-        if self.active < self.tabs.len() {
-            self.tabs.remove(self.active);
-            if self.tabs.is_empty() {
-                self.span = None;
-            }
-            self.active = self.active.min(self.tabs.len().saturating_sub(1));
-        }
-    }
-    pub fn open(&mut self, s: &Store, d: Device, k: Kind) {
-        self.focus = true;
-        if let Some(i) = self.tabs.iter().position(|v| same(&v.device, &d)) {
-            self.active = i;
-            if !self.tabs[i].live || self.tabs[i].kind != k {
-                self.tabs[i].reconnect(s, k);
-            }
-        } else {
-            self.tabs.push(Tab::new(s, d, k));
-            self.active = self.tabs.len() - 1;
-        }
-    }
-    pub fn preview(&mut self, s: &Store, page: &str) {
-        self.preview_fullscreen = page == "fullscreen";
-        self.tabs = vec![
-            Tab::new(s, s.snapshot.profile.devices[1].clone(), Kind::Desktop),
-            Tab::new(s, s.snapshot.profile.devices[0].clone(), Kind::Desktop),
-        ];
-        let tab = &mut self.tabs[0];
-        tab.size = vec2(2560., 1440.);
-        tab.menu = match page {
-            "screen" => Some(Menu::Scale),
-            "session" => Some(Menu::Control),
-            _ => None,
-        };
-        tab.live = page != "offline";
-        tab.device.remote_fps = 60;
-        tab.device.remote_detail = 3;
-        if page == "screen" {
-            let id = "0".repeat(64);
-            tab.offer = Some(QuickOffer {
-                output: mixr_display::ScreenOffer {
-                    id: id.clone(),
-                    label: "Studio PC".into(),
-                    approved: true,
-                    virtual_output: false,
-                    temporary: false,
-                },
-                modes: ["2560x1440@60", "1920x1080@60", "3840x2160@60"]
-                    .map(str::to_owned)
-                    .to_vec(),
-                before: "1920x1080@60".into(),
-                windows_scale: ScreenScale::decode(-2, -1, 2).ok(),
-                scale_issue: None,
-                display_count: 2,
-                alternatives: None,
-                guidance: None,
-                restore_before: false,
-            });
-            tab.plan = ScreenPlan::parse(&id, "2560x1440@60").ok();
-            tab.ticket = Some("preview".into());
-        }
-    }
-    pub fn show(&mut self, ctx: &Context, t: Theme, s: &mut Store) -> Option<Device> {
+
+impl Window {
+    fn draw(
+        &mut self,
+        ctx: &Context,
+        t: Theme,
+        s: &mut Store,
+        current: bool,
+        drag: &mut Option<strip::Drag>,
+    ) -> Action {
         if ctx.input(|i| i.viewport().close_requested()) {
-            self.span = None;
-            self.tabs.clear();
-            return None;
+            return Action::CloseWindow;
         }
-        if self.tabs.is_empty() {
-            return None;
-        }
-        if self.focus {
-            ctx.send_viewport_cmd(ViewportCommand::Focus);
-            self.focus = false;
-        }
+        self.hwnd = surface::parent().map_or(0, |hwnd| hwnd as usize);
+        let front = current
+            && ctx.input(|i| i.focused && !i.viewport().minimized.unwrap_or(false))
+            && (s.preview || native_input::video_window().is_some());
         for (i, tab) in self.tabs.iter_mut().enumerate() {
-            tab.poll(ctx);
+            let selected = current && i == self.active && tab.live;
+            tab.select(selected);
             if i != self.active {
-                tab.focus(false);
+                tab.surface.hide();
             }
-            if let Some(current) = s
-                .snapshot
-                .profile
-                .devices
-                .iter()
-                .find(|v| same(v, &tab.device))
-            {
-                tab.device.name.clone_from(&current.name);
-            }
+            tab.foreground(front && selected && drag.is_none());
         }
-        if self.span.is_some() && !span::available() {
-            self.span = None;
+        let mut action = Action::None;
+        let fullscreen =
+            self.preview_fullscreen || ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
+        if self.square_corners != fullscreen
+            && let Some(hwnd) = surface::parent()
+        {
+            startup::window_corners(hwnd, fullscreen);
+            self.square_corners = fullscreen;
         }
-        let mut files = None;
-        let mut close = None;
-        let fullscreen = self.preview_fullscreen
-            || self.span.is_some()
-            || ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
-        let bar = if fullscreen { 0. } else { 52. };
+        let bar = if fullscreen { 0. } else { TITLE_HEIGHT };
+        let current = &self.tabs[self.active];
+        self.aspect
+            .sync(ctx, current.size, current.live && !fullscreen);
         CentralPanel::default()
             .frame(Frame::NONE.fill(rgb(0x11141b)))
             .show(ctx, |ui| {
                 let (w, h) = (ui.max_rect().width(), ui.max_rect().height());
                 let area = rect(0., bar, w, h - bar);
-                let float = rect(
-                    ((w - 676.) / 2. + self.floating.x).clamp(4., (w - 680.).max(4.)),
-                    (14. + self.floating.y).clamp(4., (h - 56.).max(4.)),
-                    676.,
-                    52.,
-                );
-                let over_bar = fullscreen
-                    && ctx.input(|i| {
-                        i.pointer
-                            .hover_pos()
-                            .is_some_and(|p| float.expand(14.).contains(p))
-                    });
                 let idx = self.active;
+                let adjacent = |i: &usize| same(&self.tabs[*i].device, &self.tabs[idx].device);
+                let previous = (0..idx).rev().find(adjacent);
+                let next = (idx + 1..self.tabs.len()).find(adjacent);
+                if !fullscreen {
+                    self.strip
+                        .paint(ui, t, self.id, &self.tabs, idx, drag, &mut action);
+                } else {
+                    self.strip = Default::default();
+                }
                 let tab = &mut self.tabs[idx];
+                tab.follow_local_display(ctx);
+                let launcher = fullscreen.then(|| {
+                    self.floating.interact(
+                        ui,
+                        area,
+                        tab.relative || tab.native.dragging(),
+                        tab.menu.is_some(),
+                        previous.is_some(),
+                        next.is_some(),
+                    )
+                });
+                let anchor = launcher.as_ref().map(|button| button.rect);
+                let cover = launcher.as_ref().map(|button| button.bounds);
                 if tab.live {
                     if s.preview && tab.texture.is_none() {
                         let img = image::load_from_memory(include_bytes!(
@@ -547,50 +507,83 @@ impl Workspace {
                             TextureOptions::LINEAR,
                         ));
                     }
-                    if let Some(tex) = &tab.texture {
-                        let size = tex.size_vec2();
-                        let f = area.size() / size;
-                        let scale = if tab.fill || s.preview {
-                            f.x.max(f.y)
-                        } else {
-                            f.x.min(f.y)
-                        };
-                        let image = Rect::from_center_size(area.center(), size * scale);
+                    let image = aspect::picture(area, tab.size, ctx.pixels_per_point());
+                    let toast = (!tab.message.is_empty()).then(|| {
+                        Rect::from_center_size(
+                            area.center_bottom() - vec2(0., 40.),
+                            vec2(w.min(640.) - 40., 38.),
+                        )
+                    });
+                    let overlay = tab.menu.is_some()
+                        || self.strip.tooltip
+                        || launcher
+                            .as_ref()
+                            .is_some_and(|button| button.clicked || button.tooltip)
+                        || toast.is_some()
+                        || ctx.input(|i| i.viewport().minimized.unwrap_or(false));
+                    if overlay {
+                        tab.surface.hide();
+                    }
+                    let active = ctx.input(|i| {
+                        i.pointer
+                            .hover_pos()
+                            .is_some_and(|p| area.contains(p) && image.contains(p))
+                    }) || tab.relative
+                        || tab.native.engaged(ctx, image, area);
+                    let on_border = !fullscreen
+                        && !tab.relative
+                        && !tab.native.dragging()
+                        && ctx.input(|i| {
+                            !i.viewport().maximized.unwrap_or(false)
+                                && i.pointer
+                                    .interact_pos()
+                                    .is_some_and(|p| !ui.max_rect().shrink(5.).contains(p))
+                        });
+                    let interacting = (tab.native.lock_requested()
+                        || (active
+                            && !on_border
+                            && !launcher.as_ref().is_some_and(|button| button.captures)
+                            && (tab.relative
+                                || tab.native.dragging()
+                                || !toast.is_some_and(|r| {
+                                    ctx.input(|i| {
+                                        i.pointer.interact_pos().is_some_and(|p| r.contains(p))
+                                    })
+                                }))))
+                        && tab.menu.is_none()
+                        && front
+                        && !self.strip.captures
+                        && matches!(action, Action::None)
+                        && drag.is_none();
+                    tab.focus(interacting);
+                    tab.input(ctx, image, area, interacting);
+                    if !tab
+                        .session
+                        .as_ref()
+                        .is_some_and(|session| session.presentation.active())
+                    {
+                        tab.upload_fallback(ctx);
+                        if let Some(tex) = &tab.texture {
+                            ui.painter()
+                                .with_clip_rect(area)
+                                .image(tex.id(), image, uv(), WHITE);
+                        }
+                    } else if let Some(pic) = tab.latest.as_ref() {
+                        let hud = (!tab.device.hide_metrics)
+                            .then(|| metrics::hud_rect(image.intersect(area)));
+                        tab.underlay.paint(ui, image, pic, [hud, cover]);
+                    } else if let Some(tex) = &tab.texture {
                         ui.painter()
                             .with_clip_rect(area)
                             .image(tex.id(), image, uv(), WHITE);
-                        let active = ctx.input(|i| {
-                            i.focused
-                                && i.pointer
-                                    .hover_pos()
-                                    .is_some_and(|p| area.contains(p) && image.contains(p))
-                        }) || tab.relative;
-                        tab.focus(
-                            active && !over_bar && tab.menu.is_none() && ctx.input(|i| i.focused),
-                        );
-                        if !tab.focused {
-                            ctx.send_viewport_cmd(ViewportCommand::CursorGrab(CursorGrab::None));
-                        }
-                        tab.input(ctx, image);
-                        tab.paint_cursor(ui, image, area);
                     }
-                    if !tab.device.hide_metrics {
-                        tab.hud(
-                            ui,
-                            t,
-                            s,
-                            if fullscreen {
-                                area.translate(vec2(0., h - 70.))
-                            } else {
-                                area
-                            },
-                        );
+                    let hud = (!tab.device.hide_metrics)
+                        .then(|| tab.hud(ui, t, s, image.intersect(area)));
+                    if !overlay && let Some(session) = &tab.session {
+                        tab.surface
+                            .update(ctx, &session.presentation, image, area, [hud, cover]);
                     }
-                    if !tab.message.is_empty() {
-                        let toast = Rect::from_center_size(
-                            area.center_bottom() - vec2(0., 40.),
-                            vec2(w.min(640.) - 40., 38.),
-                        );
+                    if let Some(toast) = toast {
                         fill(ui, toast, 8, Color32::from_black_alpha(180));
                         clipped(
                             ui,
@@ -607,7 +600,9 @@ impl Workspace {
                 } else {
                     fill(ui, area, 0, t.paper);
                     t.icon(ui, "Unplug", area.center() - vec2(0., 73.), 38., t.muted);
-                    let status = if tab.session.is_some() {
+                    let status = if tab.creating.is_some() {
+                        t.t("正在分配显示器…", "Preparing display…")
+                    } else if tab.session.is_some() {
                         t.t("正在连接…", "Connecting…")
                     } else {
                         t.t("会话已断开", "Session disconnected")
@@ -620,7 +615,7 @@ impl Workspace {
                         14.,
                         t.muted,
                     );
-                    if tab.session.is_none()
+                    if !tab.connecting()
                         && t.button(
                             ui,
                             Rect::from_center_size(area.center() + vec2(0., 73.), vec2(139., 38.)),
@@ -629,271 +624,53 @@ impl Workspace {
                             true,
                         )
                     {
-                        tab.reconnect(s, tab.kind);
+                        action = Action::Reconnect;
                     }
                 }
-                if !fullscreen {
-                    fill(ui, rect(0., 0., w, 52.), 0, t.paper);
-                    caption(ui, t, rect(0., 0., w, 52.));
-                    t.icon(ui, "Mark", pos2(26., 26.), 24., WHITE);
-                    let tab_limit = (w - 645.).max(160.);
-                    let tab_width = (tab_limit / self.tabs.len().max(1) as f32).clamp(108., 163.);
-                    let visible = ((tab_limit / tab_width) as usize).max(1);
-                    let first = self.active.saturating_sub(visible - 1);
-                    for (i, tab) in self.tabs.iter().enumerate().skip(first).take(visible) {
-                        let r = rect(54. + (i - first) as f32 * tab_width, 8., tab_width, 36.);
-                        let select = touch(ui, r.with_max_x(r.right() - 31.));
-                        if i == self.active || select.hovered() {
-                            fill(ui, r, 8, t.hover);
-                        }
-                        dot(
-                            ui,
-                            r.left_center() + vec2(14., 0.),
-                            3.5,
-                            if tab.live { t.dot } else { t.hint },
-                        );
-                        clipped(
-                            ui,
-                            r.shrink2(vec2(25., 0.)),
-                            &tab.device.name,
-                            13.,
-                            t.ink,
-                            false,
-                        );
-                        if select.clicked() {
-                            self.active = i;
-                        }
-                        if t.quiet(
-                            ui,
-                            r.right_center() - vec2(17., 0.),
-                            "X",
-                            13.,
-                            t.t("关闭标签", "Close tab"),
-                        ) {
-                            close = Some(i);
-                        }
-                    }
-                }
-                let tab = &mut self.tabs[self.active];
-                if ctx.input(|i| i.key_pressed(Key::Escape)) {
+                if !tab.relative && drag.is_none() && ctx.input(|i| i.key_pressed(Key::Escape)) {
                     if tab.menu.is_some() {
-                        tab.menu = None;
+                        tab.back();
                     } else if self.preview_fullscreen {
                         self.preview_fullscreen = false;
                     } else if fullscreen {
-                        self.span = None;
                         ctx.send_viewport_cmd(ViewportCommand::Fullscreen(false));
                     }
                 }
-                if fullscreen && (self.preview_fullscreen || over_bar || tab.menu.is_some()) {
-                    let dark = Theme::new(t.art, true, t.en);
-                    shadow(ui, float, 13, 5);
-                    fill(ui, float, 13, dark.paper);
-                    let drag = ui
-                        .interact(
-                            rect(float.left(), float.top(), 42., 52.),
-                            Id::new("floating-grip"),
-                            Sense::drag(),
-                        )
-                        .on_hover_cursor(CursorIcon::Grab);
-                    if drag.dragged() {
-                        self.floating += drag.drag_delta();
+                if let Some(button) = &launcher {
+                    if let Some(index) = match button.step {
+                        -1 => previous,
+                        1 => next,
+                        _ => None,
+                    } {
+                        action = Action::Select(index);
                     }
-                    let p = float.left_center();
-                    dark.icon(ui, "Grip", p + vec2(22., 0.), 17., dark.muted);
-                    dark.icon(ui, "Mark", p + vec2(53., 0.), 21., WHITE);
-                    dot(ui, p + vec2(79., 0.), 3.5, dark.dot);
-                    clipped(
-                        ui,
-                        rect(p.x + 95., p.y - 14., 131., 28.),
-                        &tab.device.name,
-                        14.,
-                        dark.ink,
-                        false,
-                    );
-                    dark.icon(ui, "ChevronDown", p + vec2(232., 0.), 15., dark.text);
-                    let cycle = touch(ui, rect(p.x + 88., p.y - 15., 162., 30.)).clicked();
-                    dark.icon(ui, "Monitor", p + vec2(274., 0.), 18., dark.text);
-                    label(
-                        ui,
-                        p + vec2(291., 0.),
-                        format!("{} × {}", tab.size.x, tab.size.y),
-                        13.,
-                        dark.text,
-                    );
-                    line(ui, p + vec2(387., -9.), p + vec2(387., 9.), dark.line);
-                    if dark.quiet(ui, p + vec2(412., 0.), "Volume2", 17., t.t("声音", "Audio")) {
-                        tab.audio = !tab.audio;
-                        tab.send(Command::Audio(tab.audio));
+                    if button.clicked {
+                        tab.menu = tab.menu.is_none().then_some(Menu::Control);
                     }
-                    if dark.quiet(
-                        ui,
-                        p + vec2(450., 0.),
-                        "Folder",
-                        17.,
-                        t.t("传输文件", "Files"),
-                    ) {
-                        files = Some(tab.device.clone());
+                    button.paint(ui, t, tab.menu.is_some());
+                    if tab.sound.sending() {
+                        let mark = button.rect.right_top() + vec2(-9., 9.);
+                        dot(ui, mark, 5., rgb(0xef4919));
+                        dot(ui, mark, 2.5, WHITE);
                     }
-                    if dark.quiet(
-                        ui,
-                        p + vec2(488., 0.),
-                        "Minimize",
-                        17.,
-                        t.t("退出全屏", "Exit full screen"),
-                    ) {
-                        self.span = None;
-                        ctx.send_viewport_cmd(ViewportCommand::Fullscreen(false));
-                        self.preview_fullscreen = false;
-                    }
-                    if dark.quiet(
-                        ui,
-                        p + vec2(526., 0.),
-                        "SlidersHorizontal",
-                        17.,
-                        t.t("控制中心", "Controls"),
-                    ) {
-                        tab.menu = Some(Menu::Control);
-                    }
-                    let badge = rect(p.x + 552., p.y - 16., 110., 32.);
-                    fill(ui, badge, 7, dark.soft);
-                    center(
-                        ui,
-                        badge.center(),
-                        if tab.ticket.is_some() || s.preview {
-                            t.t("退出超级屏", "Release screen")
-                        } else {
-                            t.t("超级屏", "Super Screen")
-                        },
-                        13.,
-                        dark.primary,
-                    );
-                    if touch(ui, badge).clicked() {
-                        if let Some(token) = &tab.ticket {
-                            tab.control("super-end", token.clone());
-                        } else {
-                            tab.menu = Some(Menu::Screen);
-                            tab.read_screens();
-                        }
-                    }
-                    if cycle {
-                        self.active = (self.active + 1) % self.tabs.len();
-                        return;
-                    }
-                } else if !fullscreen && tab.toolbar(ui, t, w - 157., s.preview) {
-                    files = Some(tab.device.clone());
+                } else {
+                    tab.toolbar(ui, t, w - 147., s);
                 }
-                if !fullscreen {
+                if !fullscreen && drag.is_none() && !tab.relative && !tab.native.dragging() {
                     resize(ui);
                 }
-                if tab.menu.is_some() && tab.control_center(ctx, t, s, &mut self.span) {
-                    files = Some(tab.device.clone());
-                }
-            });
-        if let Some(i) = close {
-            self.tabs.remove(i);
-            if self.tabs.is_empty() {
-                self.span = None;
-            }
-            if i <= self.active {
-                self.active = self.active.saturating_sub(1);
-            }
-        }
-        files
-    }
-}
-impl Tab {
-    fn paint_cursor(&self, ui: &Ui, image: Rect, clip: Rect) {
-        let Some(c) = self.cursor.as_ref() else {
-            return;
-        };
-        if self.relative {
-            return;
-        }
-        use CursorIcon::*;
-        let icons = [
-            Default,
-            Text,
-            Wait,
-            Crosshair,
-            Default,
-            ResizeNwSe,
-            ResizeNeSw,
-            ResizeHorizontal,
-            ResizeVertical,
-            Move,
-            NotAllowed,
-            PointingHand,
-            Progress,
-            Help,
-        ];
-        let local = self.focused && !self.device.remote_pointer;
-        if local {
-            ui.ctx().set_cursor_icon(if c.mixr_visible {
-                icons.get(c.mixr_shape as usize).copied().unwrap_or(Default)
-            } else {
-                None
-            });
-            return;
-        }
-        if !c.mixr_visible {
-            return;
-        }
-        let p = image.min + image.size() * vec2(c.x as f32 / 32767., c.y as f32 / 32767.);
-        let painter = ui.painter().with_clip_rect(clip);
-        let black = Color32::BLACK;
-        let stroke = |a, b| {
-            painter.line_segment([a, b], Stroke::new(3., WHITE));
-            painter.line_segment([a, b], Stroke::new(1.5, black));
-        };
-        match c.mixr_shape {
-            1 => {
-                stroke(p - vec2(0., 9.), p + vec2(0., 9.));
-                for y in [-9., 9.] {
-                    stroke(p + vec2(-3., y), p + vec2(3., y));
-                }
-            }
-            2 | 12 => {
-                painter.circle_stroke(p, 7., Stroke::new(3., WHITE));
-                painter.circle_stroke(p, 7., Stroke::new(2., rgb(0x2a6fc2)));
-            }
-            3 | 9 => {
-                stroke(p - vec2(9., 0.), p + vec2(9., 0.));
-                stroke(p - vec2(0., 9.), p + vec2(0., 9.));
-            }
-            5..=8 => {
-                let v = [vec2(6., 6.), vec2(-6., 6.), vec2(9., 0.), vec2(0., 9.)]
-                    [c.mixr_shape as usize - 5];
-                stroke(p - v, p + v);
-                for d in [-1., 1.] {
-                    let q = p + v * d;
-                    for a in [-1., 1.] {
-                        stroke(q, q - v * d * 0.42 + v.rot90() * 0.4 * a);
+                if tab.menu.is_some() {
+                    match tab.control_center(ctx, t, s, anchor) {
+                        ControlAction::None => {}
+                        ControlAction::Files => action = Action::Files,
+                        ControlAction::ExitFullscreen => {
+                            self.preview_fullscreen = false;
+                            ctx.send_viewport_cmd(ViewportCommand::Fullscreen(false));
+                        }
+                        ControlAction::Disconnect => action = Action::Close(self.active),
                     }
                 }
-            }
-            10 => {
-                painter.circle_stroke(p, 8., Stroke::new(2., Color32::RED));
-                stroke(p - vec2(6., 6.), p + vec2(6., 6.));
-            }
-            11 => {
-                painter.rect(
-                    Rect::from_center_size(p + vec2(3., 11.), vec2(12., 13.)),
-                    4,
-                    WHITE,
-                    Stroke::new(1., black),
-                    StrokeKind::Inside,
-                );
-                stroke(p, p + vec2(0., 8.));
-            }
-            _ => {
-                painter.add(Shape::convex_polygon(
-                    vec![p, p + vec2(0., 17.), p + vec2(12., 12.)],
-                    WHITE,
-                    Stroke::new(1., black),
-                ));
-                stroke(p + vec2(5., 12.), p + vec2(9., 20.));
-            }
-        }
+            });
+        action
     }
 }

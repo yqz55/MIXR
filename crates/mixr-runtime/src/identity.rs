@@ -7,7 +7,7 @@ use mixr_core::{Membership, Peer, Profile, valid_address};
 use rsa::{
     RsaPrivateKey,
     pkcs1v15::{Signature, SigningKey},
-    pkcs8::EncodePrivateKey,
+    pkcs8::{DecodePrivateKey, EncodePrivateKey},
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
@@ -20,7 +20,7 @@ use std::{
 };
 use x509_cert::{
     builder::{Builder, CertificateBuilder, Profile as Purpose},
-    der::Encode,
+    der::{Decode, Encode},
     ext::pkix::ExtendedKeyUsage,
     name::Name,
     spki::SubjectPublicKeyInfoOwned,
@@ -71,8 +71,24 @@ impl Identity {
     }
     pub fn read(path: &Path) -> Result<Self> {
         let i: Self = vault::load(path)?;
-        i.authority()?;
+        i.validate_pair()?;
         Ok(i)
+    }
+    fn validate_pair(&self) -> Result<()> {
+        // The TLS provider can return Unknown for its key consistency check.
+        // Check the public key ourselves before accepting a recovered identity.
+        let leaf = x509_cert::Certificate::from_der(&self.der()?)?;
+        let key = Zeroizing::new(self.key()?);
+        let private = RsaPrivateKey::from_pkcs8_der(&key)?;
+        let public = SubjectPublicKeyInfoOwned::from_key(private.to_public_key())?;
+        let cert_key = leaf.tbs_certificate.subject_public_key_info;
+        ensure!(
+            cert_key.algorithm.oid == public.algorithm.oid
+                && cert_key.subject_public_key == public.subject_public_key,
+            "证书与私钥不匹配"
+        );
+        self.authority()?;
+        Ok(())
     }
     pub fn get_or_create(path: &Path) -> Result<Self> {
         if path.try_exists()? {
@@ -236,30 +252,80 @@ impl Registration {
         Ok(())
     }
 }
-pub fn enroll(ticket: &str, mut p: Profile) -> Result<Profile> {
+/// Read the lease from an already verified system record. The format is
+/// determined by the installed version, never by trying alternate decoders.
+pub fn read_service_lease(cert: &str, key: &str, machine_protected: bool) -> Result<Identity> {
+    ensure!(
+        (1..=65536).contains(&cert.len()) && (1..=65536).contains(&key.len()),
+        "组网租约文件无效"
+    );
+    let cert = BASE64_STANDARD.decode(cert)?;
+    let key = Zeroizing::new(BASE64_STANDARD.decode(key)?);
+    let key = if machine_protected {
+        vault::protect(&key, true, true).context("无法解密本机组网租约")?
+    } else {
+        key
+    };
+    Identity::from_der(&cert, &key).context("组网租约证书或私钥无效")
+}
+
+pub fn enroll(ticket: &str, p: Profile) -> Result<Profile> {
     let dir = vault::home()?;
     let f = dir.join("identity.v2");
     ensure!(
-        f.exists() || !dir.join("membership.v1").exists(),
+        f.try_exists()? || !dir.join("membership.v1").try_exists()?,
         "设备身份缺失"
     );
     p.validate()?;
-    let device = Identity::get_or_create(&f)?;
-    let lease = Identity::get_or_create(&dir.join("network-identity.v1"))?;
-    let reply:Registration=device.request("join",Some(json!({"Name":p.local_name,"Ticket":ticket.trim(),"LeaseKey":lease.fingerprint(),"Planner":true})))?;
-    reply.validate()?;
-    vault::save(
-        &dir.join("membership.v1"),
-        &json!({"Fingerprint":device.fingerprint(),"Registration":reply}),
+    Identity::get_or_create(&f)?;
+    Identity::get_or_create(&dir.join("network-identity.v1"))?;
+    enroll_at(&dir, ticket, p)
+}
+
+/// Enroll with the exact pair already staged in this directory. No key
+/// generation on retries, even when a file has disappeared since preflight.
+pub fn enroll_at(dir: &Path, ticket: &str, p: Profile) -> Result<Profile> {
+    p.validate()?;
+    let device = Identity::read(&dir.join("identity.v2")).context("无法读取已准备的设备证书")?;
+    let lease =
+        Identity::read(&dir.join("network-identity.v1")).context("无法读取已准备的组网租约")?;
+    let fp = device.fingerprint();
+    ensure!(
+        fp != lease.fingerprint(),
+        "设备证书与组网租约不能使用相同身份"
+    );
+    let reply: Registration = device.request(
+        "join",
+        Some(json!({
+            "Name": p.local_name, "Ticket": ticket.trim(),
+            "LeaseKey": lease.fingerprint(), "Planner": true
+        })),
     )?;
+    save_reply(dir, &fp, p, reply)
+}
+
+fn save_reply(dir: &Path, fp: &str, mut p: Profile, reply: Registration) -> Result<Profile> {
+    reply.validate()?;
+    ensure!(
+        !p.devices.iter().any(|d| d.address == reply.address),
+        "登记服务分配的地址 {} 与已有设备冲突，未覆盖本机资料。",
+        reply.address
+    );
     p.local_address = reply.address;
     p.membership = Some(reply.membership);
     p.validate()?;
     vault::save(&dir.join("profile.v1"), &p)?;
+    vault::save(
+        &dir.join("membership.v1"),
+        &json!({"Fingerprint":fp,"Registration":{"Address":p.local_address,"Membership":p.membership}}),
+    )?;
     Ok(p)
 }
 pub fn network_config(p: &Profile) -> Result<Value> {
-    let lease = Identity::read(&vault::home()?.join("network-identity.v1"))?;
+    network_config_at(&vault::home()?, p)
+}
+pub fn network_config_at(dir: &Path, p: &Profile) -> Result<Value> {
+    let lease = Identity::read(&dir.join("network-identity.v1"))?;
     let m = p.membership.as_ref().context("尚未登记")?;
     ensure!(m.server == RELAY, "组网配置需要重新登记");
     let key = Zeroizing::new(lease.key()?);
@@ -270,6 +336,83 @@ pub fn network_config(p: &Profile) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn registration() -> Registration {
+        Registration {
+            address: "10.77.84.3".into(),
+            membership: Membership {
+                network: "test".into(),
+                secret: "s".repeat(32),
+                server: RELAY.into(),
+            },
+        }
+    }
+    #[test]
+    fn staged_keys_and_service_lease_formats() -> Result<()> {
+        let tmp = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR"))?;
+        let home = tmp.path();
+        let path = home.join("identity.v2");
+        let lease_path = home.join("network-identity.v1");
+        let device = Identity::create()?;
+        let lease = Identity::create()?;
+        assert!(enroll_at(home, "", Profile::default()).is_err());
+        assert!(!path.exists());
+        vault::save(&path, &device)?;
+        assert!(enroll_at(home, "", Profile::default()).is_err());
+        assert!(!lease_path.exists());
+        vault::save(&lease_path, &device)?;
+        assert!(enroll_at(home, "", Profile::default()).is_err());
+        assert!(!home.join("membership.v1").exists());
+        assert!(!home.join("profile.v1").exists());
+
+        let old = read_service_lease(&lease.certificate, &lease.key, false)?;
+        assert_eq!(old.fingerprint(), lease.fingerprint());
+        assert!(read_service_lease(&lease.certificate, &lease.key, true).is_err());
+        assert!(read_service_lease(&lease.certificate, &device.key, false).is_err());
+        vault::save(&lease_path, &lease)?;
+        let p = save_reply(
+            home,
+            &device.fingerprint(),
+            Profile::default(),
+            registration(),
+        )?;
+        let receipt: Value = vault::load(&home.join("membership.v1"))?;
+        assert_eq!(receipt["Fingerprint"], device.fingerprint());
+        assert_eq!(receipt["Registration"]["Address"], p.local_address);
+        let cfg = network_config_at(home, &p)?;
+        let cert = cfg["LeaseCert"].as_str().unwrap();
+        let key = cfg["LeaseKey"].as_str().unwrap();
+        assert!(read_service_lease(cert, key, false).is_err());
+        assert!(read_service_lease(&device.certificate, key, true).is_err());
+        assert_eq!(
+            read_service_lease(cert, key, true)?.fingerprint(),
+            lease.fingerprint()
+        );
+        Ok(())
+    }
+    #[test]
+    fn conflicting_address_preserves_files() -> Result<()> {
+        let tmp = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR"))?;
+        let home = tmp.path();
+        let reply = registration();
+        let mut p = Profile::default();
+        p.devices.push(mixr_core::Device {
+            address: reply.address.clone(),
+            name: "Saved PC".into(),
+            ..Default::default()
+        });
+        p.validate()?;
+        let profile = home.join("profile.v1");
+        let receipt = home.join("membership.v1");
+        vault::save(&profile, &p)?;
+        vault::save(&receipt, &json!({"original":true}))?;
+        let old_profile = std::fs::read(&profile)?;
+        let old_receipt = std::fs::read(&receipt)?;
+        let err = save_reply(home, &"A".repeat(64), p, reply).err().unwrap();
+        assert!(err.to_string().contains("冲突"));
+        assert_eq!(std::fs::read(&profile)?, old_profile);
+        assert_eq!(std::fs::read(&receipt)?, old_receipt);
+        Ok(())
+    }
     #[test]
     fn join_requires_the_current_relay() -> Result<()> {
         let mut reply: Registration = serde_json::from_value(json!({
@@ -301,14 +444,14 @@ mod tests {
         Ok(())
     }
 }
-pub use crate::legacy::import_legacy;
+pub use crate::legacy::{import_legacy, read_legacy_device};
 impl Identity {
     pub(crate) fn from_der(cert: &[u8], key: &[u8]) -> Result<Self> {
         let id = Self {
             certificate: BASE64_STANDARD.encode(cert),
             key: BASE64_STANDARD.encode(key),
         };
-        id.authority()?;
+        id.validate_pair()?;
         Ok(id)
     }
 }

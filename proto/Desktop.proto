@@ -11,6 +11,20 @@ message CursorPosition {
   bool mixr_game_lock = 51001;
   bool mixr_visible = 51002;
   uint32 mixr_shape = 51003;
+  // Reliable stream. A changed image accompanies its first position.
+  // Subsequent custom positions reuse the most recently received image.
+  bool mixr_custom = 51004;
+  CursorImage mixr_image = 51005;
+}
+
+message CursorImage {
+  uint32 width = 1;
+  uint32 height = 2;
+  uint32 hot_x = 3;
+  uint32 hot_y = 4;
+  // Top-down straight-alpha BGRA pixels or, with an AND mask, the XOR plane.
+  bytes bgra = 5;
+  bytes mask = 6;
 }
 
 enum ClipboardFormat {
@@ -53,6 +67,23 @@ message FileDirectory {
   int32 id = 1;
   string path = 2;
   repeated FileEntry entries = 3;
+  // Only on the drive listing. Older clients continue to see plain drive names.
+  repeated FilePlace mixr_places = 51001;
+}
+
+message FilePlace {
+  enum Kind {
+    Drive = 0;
+    Desktop = 1;
+    Documents = 2;
+    Pictures = 3;
+    Videos = 4;
+    Music = 5;
+    Downloads = 6;
+  }
+  Kind kind = 1;
+  string path = 2;
+  string volume_label = 3;
 }
 
 message ReadDir {
@@ -101,4 +132,15 @@ message FileTransferReceiveRequest {
 message FileDirCreate {
   int32 id = 1;
   string path = 2;
+}
+
+// Only sent on file sessions whose host advertised FileEdits.
+message FileEdit {
+  int32 id = 1;
+  string path = 2;
+  optional bool folder = 3;
+  oneof action {
+    string rename = 4; // A single name, never a target path.
+    bool delete = 5;
+  }
 }

@@ -13,7 +13,7 @@ use std::{
     },
     ptr::{null, null_mut},
     sync::{
-        Mutex,
+        Mutex, RwLock,
         atomic::{AtomicBool, Ordering},
     },
     thread,
@@ -34,10 +34,29 @@ use windows_sys::Win32::{
 
 const PIPE: &str = r"\\.\pipe\MIXR.DisplayLease.v3";
 const OPEN: Duration = Duration::from_millis(15500);
+// Creating an extension occupies the same display lock as the desktop's
+// heartbeat. Leave time for mode validation and renewal of the other slots.
+const EXTEND_OPEN: Duration = Duration::from_secs(11);
 const LOST: Duration = Duration::from_millis(14500);
 const READ_WRITE: u32 = 0x12019b;
 static STOP: AtomicBool = AtomicBool::new(false);
-static LAST: Mutex<Option<String>> = Mutex::new(None);
+static PROJECTION: RwLock<()> = RwLock::new(());
+// Keep the exact SWD callback identity for each slot until Windows completes
+// removal, even if the callback returned a decorated instance name.
+struct LastDevice {
+    root: String,
+    panel: String,
+}
+static LAST: [Mutex<Option<LastDevice>>; device::ROOTS.len()] =
+    [const { Mutex::new(None) }; device::ROOTS.len()];
+
+fn pipe_name(slot: usize) -> String {
+    if slot == 0 {
+        PIPE.to_owned()
+    } else {
+        format!("{PIPE}.extend{slot}")
+    }
+}
 
 fn retry() {
     thread::sleep(Duration::from_millis(20));
@@ -139,6 +158,21 @@ impl Pipe {
     fn raw(&self) -> HANDLE {
         self.0.as_raw_handle()
     }
+    fn connected(&self) -> Result<bool> {
+        if unsafe { ConnectNamedPipe(self.raw(), null_mut()) } != 0 {
+            return Ok(true);
+        }
+        match unsafe { GetLastError() } {
+            ERROR_PIPE_CONNECTED => Ok(true),
+            ERROR_PIPE_LISTENING => Ok(false),
+            ERROR_NO_DATA => {
+                // Client disconnected before we observed the connection.
+                unsafe { DisconnectNamedPipe(self.raw()) };
+                Ok(false)
+            }
+            _ => bail!("等待显示通道失败"),
+        }
+    }
     fn ready(&self) -> Result<usize> {
         let mut n = 0;
         ensure!(
@@ -185,11 +219,16 @@ impl Pipe {
             return Ok(msg);
         }
     }
-    fn connect(service: &Service, deadline: Instant) -> Result<Self> {
-        let name = wide(PIPE);
+    fn connect(service: &Service, deadline: Instant, slot: usize) -> Result<Self> {
+        let name = wide(&pipe_name(slot));
         let until = deadline.min(Instant::now() + Duration::from_millis(2500));
         loop {
-            ensure!(Instant::now() < until, "显示服务无响应");
+            if Instant::now() >= until {
+                if slot != 0 {
+                    bail!("扩展屏服务无响应，请确认被控端已更新 MIXR 显示组件");
+                }
+                bail!("显示服务无响应");
+            }
             let raw = unsafe {
                 CreateFileW(
                     name.as_ptr(),
@@ -233,15 +272,48 @@ fn grant() -> Result<String> {
     );
     Ok(scope)
 }
-pub(super) fn free() -> Result<bool> {
-    let previous = LAST.lock().map_err(|_| anyhow::anyhow!("显示状态异常"))?;
-    if device::present(device::ROOT)? {
+fn slot_free(slot: usize) -> Result<bool> {
+    let previous = LAST[slot]
+        .lock()
+        .map_err(|_| anyhow::anyhow!("显示状态异常"))?;
+    let expected = device::ROOTS[slot];
+    if device::present(expected)? {
         return Ok(false);
     }
-    if let Some(root) = previous.as_ref() {
-        return Ok(!device::present(root)?);
+    if let Some(last) = previous
+        .as_ref()
+        .filter(|d| !d.root.eq_ignore_ascii_case(expected))
+    {
+        return Ok(!device::present(&last.root)?);
     }
     Ok(true)
+}
+// Pipe closure and PnP removal are asynchronous. A recently closed panel
+// must not be adopted by the next tab as an existing, unleased monitor.
+pub(super) fn leased_panel(path: &str) -> bool {
+    LAST.iter().any(|slot| {
+        slot.lock().map_or(true, |last| {
+            last.as_ref()
+                .is_some_and(|d| super::layout::owned(path, &d.panel))
+        })
+    })
+}
+pub(super) fn free() -> Result<bool> {
+    for slot in 0..device::ROOTS.len() {
+        if !slot_free(slot)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+fn extension_slot(unused: impl Fn(usize) -> Result<bool>) -> Result<usize> {
+    ensure!(unused(0)?, "请先退出独占超级屏，再添加显示器");
+    for slot in 1..device::ROOTS.len() {
+        if unused(slot)? {
+            return Ok(slot);
+        }
+    }
+    bail!("已达到 {} 块虚拟扩展屏上限", device::ROOTS.len() - 1)
 }
 pub(super) fn available() -> bool {
     grant().is_ok() && free().unwrap_or(false) && install::client().is_ok()
@@ -258,9 +330,20 @@ pub(super) struct Device {
 }
 impl Device {
     pub(super) fn open(fingerprint: &str, token: &str) -> Result<Self> {
-        let deadline = Instant::now() + Duration::from_secs(18);
-        let scope = grant()?;
         ensure!(free()?, "已有临时显示设备");
+        Self::open_slot(fingerprint, token, 0)
+    }
+    pub(super) fn extend(fingerprint: &str, token: &str) -> Result<Self> {
+        Self::open_slot(fingerprint, token, extension_slot(slot_free)?)
+    }
+    fn open_slot(fingerprint: &str, token: &str, slot: usize) -> Result<Self> {
+        let budget = if slot == 0 {
+            Duration::from_secs(18)
+        } else {
+            EXTEND_OPEN + Duration::from_secs(1)
+        };
+        let deadline = Instant::now() + budget;
+        let scope = grant()?;
         let binding = binding(&scope, fingerprint, token)?;
         let service = install::client()?;
         let start = Instant::now();
@@ -274,13 +357,23 @@ impl Device {
             }
             retry();
         }
-        let pipe = Pipe::connect(&service, deadline)?;
-        ensure!(grant()? == scope && free()?);
+        let pipe = Pipe::connect(&service, deadline, slot)?;
+        ensure!(grant()? == scope);
+        if slot == 0 {
+            ensure!(free()?, "已有临时显示设备");
+        } else {
+            ensure!(slot_free(0)? && slot_free(slot)?, "显示设备已变化，请重试");
+        }
         pipe.write(&binding)?;
         let reply = pipe.read::<512>(deadline.min(Instant::now() + Duration::from_secs(16)))?;
         let (root, hash) = decode(&reply)?;
-        *LAST.lock().map_err(|_| anyhow::anyhow!("显示状态异常"))? = Some(root.clone());
         let panel = device::inspect(&root)?.context("未找到临时屏幕")?;
+        *LAST[slot]
+            .lock()
+            .map_err(|_| anyhow::anyhow!("显示状态异常"))? = Some(LastDevice {
+            root: root.clone(),
+            panel: panel.name.clone(),
+        });
         ensure!(
             proof(&binding, &root, &panel.receipt) == hash
                 && grant()? == scope
@@ -375,29 +468,42 @@ fn dispatch(args: Vec<OsString>) -> Result<()> {
 }
 
 fn listen() -> Result<()> {
-    while !STOP.load(Ordering::Acquire) {
-        let r = Registration::read()?;
-        ensure!(!r.display_revoked && r.super_screen.is_some());
-        let pipe = Pipe::listen(PIPE, &r.owner)?;
-        let idle = Instant::now();
-        loop {
-            if STOP.load(Ordering::Acquire) || idle.elapsed() >= Duration::from_secs(25) {
-                return Ok(());
-            }
-            let ok = unsafe { ConnectNamedPipe(pipe.raw(), null_mut()) };
-            if ok == 0 {
-                match unsafe { GetLastError() } {
-                    ERROR_PIPE_CONNECTED => break,
-                    ERROR_NO_DATA => break,
-                    ERROR_PIPE_LISTENING => {}
-                    _ => bail!("等待显示通道失败"),
+    let host = &Registration::read()?;
+    ensure!(!host.display_revoked && host.super_screen.is_some());
+    // Reserve every first-instance name for the lifetime of this process.
+    // Each worker owns one pipe connection and its corresponding SWD. A slow
+    // attach must not block heartbeats on monitors already being streamed.
+    let pipes = (0..device::ROOTS.len())
+        .map(|slot| Pipe::listen(&pipe_name(slot), &host.owner))
+        .collect::<Result<Vec<_>>>()?;
+    thread::scope(|scope| {
+        let mut workers = [const { None::<thread::ScopedJoinHandle<()>> }; device::ROOTS.len()];
+        let mut idle = Instant::now();
+        while !STOP.load(Ordering::Acquire) && idle.elapsed() < Duration::from_secs(25) {
+            for (slot, (pipe, worker)) in pipes.iter().zip(&mut workers).enumerate() {
+                if let Some(task) = worker {
+                    idle = Instant::now();
+                    if !task.is_finished() {
+                        continue;
+                    }
+                    worker
+                        .take()
+                        .unwrap()
+                        .join()
+                        .map_err(|_| anyhow::anyhow!("显示租约线程异常"))?;
+                    unsafe { DisconnectNamedPipe(pipe.raw()) };
+                }
+                if pipe.connected()? {
+                    idle = Instant::now();
+                    *worker = Some(scope.spawn(move || {
+                        let _ = serve(pipe, host, slot);
+                    }));
                 }
             }
             retry();
         }
-        let _ = serve(&pipe, &r);
-    }
-    Ok(())
+        Ok(())
+    })
 }
 
 fn identify(pipe: &Pipe) -> Result<String> {
@@ -448,7 +554,7 @@ fn current(
         && expected.iter().any(|v| *v != 0)
         && expected == pulse
 }
-fn serve(pipe: &Pipe, host: &Registration) -> Result<()> {
+fn serve(pipe: &Pipe, host: &Registration, slot: usize) -> Result<()> {
     let mut pid = 0;
     let mut session = 0;
     ensure!(unsafe { GetNamedPipeClientProcessId(pipe.raw(), &mut pid) } != 0 && pid != 0);
@@ -496,6 +602,18 @@ fn serve(pipe: &Pipe, host: &Registration) -> Result<()> {
     );
     let scope = host.scope(&consent::hash(&app)?);
     ensure!(!host.display_revoked && host.super_screen.as_ref() == Some(&scope));
+    // Distinct pipes can race before Windows publishes their PnP nodes. Hold
+    // this guard across the entire authenticated lease, including SWD drop.
+    let (_exclusive, _extended);
+    if slot == 0 {
+        _exclusive = PROJECTION
+            .try_write()
+            .map_err(|_| anyhow::anyhow!("已有扩展屏"))?;
+    } else {
+        _extended = PROJECTION
+            .try_read()
+            .map_err(|_| anyhow::anyhow!("已有独占超级屏"))?;
+    }
     let mut policy = None::<Instant>;
     let mut valid = || -> Result<()> {
         ensure!(!STOP.load(Ordering::Acquire) && running() && console() == session);
@@ -513,24 +631,26 @@ fn serve(pipe: &Pipe, host: &Registration) -> Result<()> {
         Ok(())
     };
     let started = Instant::now();
+    let open = if slot == 0 { OPEN } else { EXTEND_OPEN };
     // A stalled kernel operation cannot hold this service-owned SWD forever.
     let (cancel, watch) = std::sync::mpsc::channel::<()>();
     thread::spawn(move || {
         if matches!(
-            watch.recv_timeout(OPEN + Duration::from_secs(2)),
+            watch.recv_timeout(open + Duration::from_secs(2)),
             Err(std::sync::mpsc::RecvTimeoutError::Timeout)
         ) {
             std::process::exit(1460)
         }
     });
     let mut check = || -> Result<()> {
-        ensure!(started.elapsed() < OPEN && pipe.ready()? == 0);
+        ensure!(started.elapsed() < open && pipe.ready()? == 0);
         valid()
     };
     let mut stage = 5u8;
-    let temporary = match device::attach(&mut check, &mut stage) {
+    let temporary = match device::attach(slot, &mut check, &mut stage) {
         Ok(value) => value,
         Err(error) => {
+            drop(cancel);
             let mut msg = [0; 512];
             msg[0] = 3;
             msg[1] = stage;
@@ -539,7 +659,14 @@ fn serve(pipe: &Pipe, host: &Registration) -> Result<()> {
                 .and_then(|e| e.raw_os_error())
                 .unwrap_or(0);
             msg[4..8].copy_from_slice(&code.to_le_bytes());
-            let _ = pipe.write(&msg);
+            if pipe.write(&msg).is_ok() {
+                // DisconnectNamedPipe discards unread bytes. Give the client
+                // a bounded opportunity to receive the diagnostic and close.
+                let until = Instant::now() + Duration::from_millis(300);
+                while Instant::now() < until && pipe.ready().is_ok() {
+                    retry();
+                }
+            }
             return Err(error);
         }
     };
@@ -573,6 +700,37 @@ fn serve(pipe: &Pipe, host: &Registration) -> Result<()> {
 mod tests {
     use super::*;
     #[test]
+    fn extensions_have_independent_fixed_adapters_and_pipes() -> Result<()> {
+        assert_eq!(pipe_name(0), PIPE);
+        assert_eq!(device::ROOTS[0], device::ROOT);
+        for (i, root) in device::ROOTS.iter().enumerate() {
+            assert!(device::valid_root(root));
+            for (j, other) in device::ROOTS[..i].iter().enumerate() {
+                assert!(!root.eq_ignore_ascii_case(other));
+                assert!(!pipe_name(i).eq_ignore_ascii_case(&pipe_name(j)));
+            }
+        }
+        assert_eq!(extension_slot(|_| Ok(true))?, 1);
+        assert_eq!(extension_slot(|i| Ok(i != 1))?, 2);
+        assert_eq!(extension_slot(|i| Ok(i == 0 || i == 3))?, 3);
+        assert!(extension_slot(|i| Ok(i != 0)).is_err());
+        assert!(extension_slot(|i| Ok(i == 0)).is_err());
+        assert!(extension_slot(|_| bail!("device status unknown")).is_err());
+        Ok(())
+    }
+    #[test]
+    fn detached_panel_is_excluded_until_pnp_catches_up() {
+        let last = LAST[1].lock().unwrap().replace(LastDevice {
+            root: device::ROOTS[1].into(),
+            panel: r"DISPLAY\MIXRTEST\123".into(),
+        });
+        let path = r"\\?\display#mixrtest#123#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}";
+        let detached = leased_panel(path);
+        let unrelated = leased_panel(&path.replace("123", "321"));
+        *LAST[1].lock().unwrap() = last;
+        assert!(detached && !unrelated);
+    }
+    #[test]
     fn local_channel_is_exclusive_and_reports_owner() -> Result<()> {
         let mut salt = [0u8; 16];
         getrandom::fill(&mut salt).unwrap();
@@ -594,6 +752,7 @@ mod tests {
             })
         };
         let client = Pipe(open()?);
+        assert!(server.connected()?);
         assert!(open().is_err());
         ensure!(
             unsafe { SetNamedPipeHandleState(client.raw(), &PIPE_NOWAIT, null(), null()) } != 0
@@ -612,6 +771,15 @@ mod tests {
         assert!(client.read::<1>(Instant::now()).is_err());
         drop(client);
         assert!(server.ready().is_err());
+        assert_ne!(unsafe { DisconnectNamedPipe(server.raw()) }, 0);
+        assert!(!server.connected()?);
+        let second = Pipe(open()?);
+        assert!(server.connected()?);
+        second.write(&[77; 32])?;
+        assert_eq!(
+            server.read::<32>(Instant::now() + Duration::from_secs(1))?,
+            [77; 32]
+        );
         Ok(())
     }
     #[test]

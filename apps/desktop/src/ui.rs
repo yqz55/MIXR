@@ -68,7 +68,7 @@ pub fn icon_image() -> IconData {
         rgba: map.take(),
     }
 }
-fn raster(data: &[u8], width: u32) -> resvg::tiny_skia::Pixmap {
+pub(crate) fn raster(data: &[u8], width: u32) -> resvg::tiny_skia::Pixmap {
     use resvg::{
         tiny_skia::{Pixmap, Transform},
         usvg,

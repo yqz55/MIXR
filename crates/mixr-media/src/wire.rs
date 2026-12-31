@@ -2,6 +2,7 @@ use std::io::{self, ErrorKind::InvalidData, Read, Write};
 
 const MAGIC: u32 = 0x0158_4D00;
 pub const CHUNK_BYTES: usize = 128 * 1024;
+pub const MAX_CURSOR_EDGE: usize = 256;
 
 macro_rules! operations {
     ($($variant:ident = $id:literal => $max:expr),+ $(,)?) => {
@@ -29,14 +30,16 @@ macro_rules! operations {
 
 operations! {
     Ping = 1 => 0, Pong = 2 => 0, Rights = 3 => 0, Failure = 4 => 16384,
-    Video = 10 => 16 * 1024 * 1024, Audio = 11 => 8192, Cursor = 12 => 64,
-    Encoding = 13 => 0, Display = 14 => 0, DatagramOffer = 15 => 48,
-    DatagramControl = 16 => 0, Reliable = 17 => 0,
+    Video = 10 => 16 * 1024 * 1024, Audio = 11 => 8192,
+    Cursor = 12 => 5 * MAX_CURSOR_EDGE * MAX_CURSOR_EDGE + 128,
+    Encoding = 13 => 512, Display = 14 => 0, DatagramOffer = 15 => 48,
+    DatagramControl = 16 => 0, Reliable = 17 => 0, Notice = 18 => 2048,
     Input = 20 => 64, Gamepad = 21 => 64, Feedback = 22 => 64,
     Command = 23 => 0, Clipboard = 24 => 4 * 1024 * 1024, ReleaseInput = 25 => 0,
     List = 30 => 16384, Items = 31 => 512 * 1024, Fetch = 32 => 16384,
     Put = 33 => 16384, Chunk = 34 => CHUNK_BYTES + 64, Finish = 35 => 64,
     Receipt = 36 => 16384, Cancel = 37 => 64, MakeDirectory = 38 => 16384,
+    FileEdit = 39 => 16384,
 }
 
 #[derive(Debug, Clone, Eq, PartialEq)]
@@ -70,7 +73,9 @@ impl Frame {
         source.read_exact(&mut data)?;
         Ok(Self::new(op, word(4), word(8), data))
     }
-    pub fn write(&self, dest: &mut (impl Write + ?Sized)) -> io::Result<()> {
+    /// Validated framing shared by the blocking file transport and the
+    /// streaming writer, which keeps the payload in its original allocation.
+    pub fn header(&self) -> io::Result<[u8; 16]> {
         if self.data.len() > self.op.max_len() {
             return Err(io::Error::new(InvalidData, "oversized MIXR frame"));
         }
@@ -83,7 +88,10 @@ impl Frame {
         ]) {
             chunk.copy_from_slice(&word.to_le_bytes());
         }
-        dest.write_all(&header)?;
+        Ok(header)
+    }
+    pub fn write(&self, dest: &mut (impl Write + ?Sized)) -> io::Result<()> {
+        dest.write_all(&self.header()?)?;
         dest.write_all(&self.data)
     }
 }

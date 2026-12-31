@@ -36,20 +36,27 @@ pub struct Device {
     #[serde(deserialize_with = "nullable")]
     pub fingerprint: String,
     pub automatic_name: bool,
-    pub app: String,
-    pub resolution: String,
     pub fps: i32,
     pub bitrate: i32,
+    #[serde(deserialize_with = "audio_layout")]
     pub audio: String,
     pub hdr: bool,
     pub yuv444: bool,
-    pub remote_detail: i32,
-    pub remote_fps: i32,
-    pub remote_yuv444: bool,
+    pub keyboard_enabled: bool,
+    pub clipboard_enabled: bool,
+    pub audio_enabled: bool,
+    pub gamepad_enabled: bool,
     pub remote_pointer: bool,
     pub hide_metrics: bool,
-    pub compact_metrics: bool,
     pub last_used: Option<String>,
+}
+fn audio_layout<'de, D: Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+    let value = String::deserialize(d)?;
+    Ok(match value.as_str() {
+        "5.1-surround" => "5.1".into(),
+        "7.1-surround" => "7.1".into(),
+        _ => value,
+    })
 }
 impl Default for Device {
     fn default() -> Self {
@@ -58,30 +65,29 @@ impl Default for Device {
             address: String::new(),
             fingerprint: String::new(),
             automatic_name: false,
-            app: "Desktop".into(),
-            resolution: "1920x1080".into(),
             fps: 60,
             bitrate: 20000,
             audio: "stereo".into(),
             hdr: false,
             yuv444: false,
-            remote_detail: 2,
-            remote_fps: 30,
-            remote_yuv444: false,
+            keyboard_enabled: true,
+            clipboard_enabled: true,
+            audio_enabled: true,
+            gamepad_enabled: true,
             remote_pointer: false,
             hide_metrics: false,
-            compact_metrics: false,
             last_used: None,
         }
     }
 }
 impl Device {
-    pub fn quality(&self) -> i32 {
-        if matches!(self.remote_detail, 1..=4) && matches!(self.remote_fps, 30 | 60 | 90 | 120) {
-            self.remote_detail | self.remote_fps << 8 | i32::from(self.remote_yuv444) << 7
-        } else {
-            2 | 30 << 8
-        }
+    /// Initial client switches. The host can independently revoke any capability.
+    pub fn enabled(&self) -> i32 {
+        rights::DISPLAY
+            | (i32::from(self.keyboard_enabled) * rights::KEYBOARD)
+            | (i32::from(self.clipboard_enabled) * rights::CLIPBOARD)
+            | (i32::from(self.audio_enabled) * rights::AUDIO)
+            | (i32::from(self.gamepad_enabled) * rights::GAMEPAD)
     }
 }
 #[derive(Clone, Default, Serialize, Deserialize, PartialEq, Debug)]
@@ -141,7 +147,6 @@ impl Profile {
                     && seen.insert(&d.address)
                     && !d.name.trim().is_empty()
                     && d.name.encode_utf16().count() <= 64
-                    && valid_app(&d.app)
                     && (d.fingerprint.is_empty() || fingerprint(&d.fingerprint)),
                 "设备记录无效"
             );

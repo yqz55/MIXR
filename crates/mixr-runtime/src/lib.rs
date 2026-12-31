@@ -5,7 +5,7 @@ pub mod vault;
 
 mod link;
 
-mod apps;
+mod channels;
 mod runtime;
 mod stream;
 pub use runtime::Runtime;

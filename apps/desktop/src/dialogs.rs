@@ -1,5 +1,6 @@
 use crate::*;
 use anyhow::{Context as AnyhowContext, Result, ensure};
+use mixr_core::BITRATE_KBPS;
 use serde_json::{Value, json};
 use std::thread::JoinHandle;
 pub enum Dialog {
@@ -11,14 +12,11 @@ pub enum Dialog {
     Lock,
     Disable,
     About,
-    Game(String, String),
     Address(String, bool),
     Plan,
     Book(Value),
     Confirm(Value, bool),
     Cancel(Value),
-    Apps(Device, Vec<String>),
-    Quit(Device),
     Message(String),
     Wait(JoinHandle<Result<Box<Dialog>>>),
 }
@@ -195,60 +193,219 @@ fn plan_form(ui: &mut Ui, t: Theme, book: &mut Value) -> Option<Value> {
     }
     None
 }
+pub fn copy_quality(to: &mut Device, from: &Device) {
+    to.bitrate = from.bitrate;
+    to.audio.clone_from(&from.audio);
+    to.fps = from.fps;
+    to.yuv444 = from.yuv444;
+    to.hdr = from.hdr;
+}
+pub(crate) const BITRATE_PRESETS: [(i32, &str, &str); 5] = [
+    (5_000, "省流", "Lite"),
+    (10_000, "流畅", "Smooth"),
+    (20_000, "高清", "HD"),
+    (40_000, "超清", "Ultra"),
+    (80_000, "极清", "Max"),
+];
+
+pub(crate) fn mbps(kbps: i32) -> f64 {
+    f64::from(kbps) / 1_000.
+}
+
+pub fn quality_summary(d: &Device) -> String {
+    format!("{} Mbps · {} FPS", mbps(d.bitrate), d.fps)
+}
+
+// The thumb and the active track share one scale in both sound and quality controls.
+fn slider_track(
+    ui: &Ui,
+    t: Theme,
+    mut response: Response,
+    tick: &mut usize,
+    last: usize,
+) -> Response {
+    let r = response.rect;
+    let range = r.left() + 8. ..=r.right() - 8.;
+    let before = *tick;
+    if let Some(pos) = response.interact_pointer_pos() {
+        response.request_focus();
+        *tick = remap_clamp(pos.x, range.clone(), 0. ..=last as f32).round() as usize;
+    }
+    if response.has_focus() {
+        ui.memory_mut(|m| {
+            m.set_focus_lock_filter(
+                response.id,
+                EventFilter {
+                    horizontal_arrows: true,
+                    ..Default::default()
+                },
+            );
+        });
+        ui.input(|i| {
+            if i.key_pressed(Key::Home) {
+                *tick = 0;
+            } else if i.key_pressed(Key::End) {
+                *tick = last;
+            } else {
+                *tick = tick
+                    .saturating_sub(i.num_presses(Key::ArrowLeft))
+                    .saturating_add(i.num_presses(Key::ArrowRight))
+                    .min(last);
+            }
+        });
+    }
+    if *tick != before {
+        response.mark_changed();
+    }
+    let thumb = pos2(lerp(range, *tick as f32 / last as f32), r.center().y);
+    let rail = Rect::from_center_size(r.center(), vec2(r.width(), 5.));
+    fill(ui, rail, 3, t.line);
+    fill(ui, rail.with_max_x(thumb.x), 3, t.primary);
+    if response.has_focus() || response.hovered() {
+        dot(ui, thumb, 10., t.soft);
+    }
+    shadow(ui, Rect::from_center_size(thumb, Vec2::splat(15.)), 8, 1);
+    dot(ui, thumb, 7.5, WHITE);
+    dot(ui, thumb, 5.5, t.primary);
+    response.on_hover_cursor(CursorIcon::ResizeHorizontal)
+}
+
+pub(crate) fn level_slider(ui: &mut Ui, t: Theme, fraction: &mut f32) -> Response {
+    let mut tick = (fraction.clamp(0., 1.) * 100.).round() as usize;
+    let (_, response) =
+        ui.allocate_exact_size(vec2(ui.available_width().max(18.), 26.), Sense::drag());
+    let response = slider_track(ui, t, response, &mut tick, 100);
+    if response.changed() {
+        *fraction = tick as f32 / 100.;
+    }
+    response
+        .widget_info(|| WidgetInfo::slider(ui.is_enabled(), tick as f64, t.t("音量", "Volume")));
+    response
+}
+
+// Give everyday rates more room on a short track. Each arrow press is one step.
+fn bitrate_steps() -> impl Iterator<Item = i32> {
+    let (min, max) = BITRATE_KBPS.into_inner();
+    (min..10_000)
+        .step_by(100)
+        .chain((10_000..50_000).step_by(500))
+        .chain((50_000..100_000).step_by(1_000))
+        .chain((100_000..=max).step_by(5_000))
+}
+
+pub(crate) fn bitrate_slider(ui: &mut Ui, t: Theme, kbps: &mut i32) -> Response {
+    let (min, max) = BITRATE_KBPS.into_inner();
+    *kbps = (*kbps).clamp(min, max);
+    let last = bitrate_steps().count() - 1;
+    let mut tick = bitrate_steps().take_while(|rate| *rate < *kbps).count();
+    let reserve = width(ui, "500.000 Mbps", 13.) + 10.;
+    let (_, row) = ui.allocate_space(vec2(ui.available_width().max(reserve + 18.), 26.));
+    let rail = row.with_max_x(row.right() - reserve);
+    let id = Id::new(("bitrate-slider", ui.ctx().viewport_id()));
+    let mut response = slider_track(ui, t, ui.interact(rail, id, Sense::drag()), &mut tick, last);
+    // Opening the panel must preserve existing rates between ticks, down to 1 Kbps.
+    if response.changed() || response.interact_pointer_pos().is_some() {
+        let rate = bitrate_steps().nth(tick).unwrap();
+        if rate != *kbps {
+            *kbps = rate;
+            response.mark_changed();
+        }
+    }
+    right(
+        ui,
+        row.right_center(),
+        format!("{} Mbps", mbps(*kbps)),
+        13.,
+        t.text,
+    );
+    response.widget_info(|| {
+        WidgetInfo::slider(
+            ui.is_enabled(),
+            mbps(*kbps),
+            t.t("自定义码率", "Custom bitrate"),
+        )
+    });
+    response
+}
+
 pub fn quality(ui: &mut Ui, t: Theme, d: &mut Device) {
-    Grid::new("quality").spacing(vec2(25., 14.)).show(ui, |ui| {
-        ui.label(t.t("应用名称", "Application"));
-        ui.text_edit_singleline(&mut d.app);
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.;
+        let w = (ui.available_width() - 24.) / BITRATE_PRESETS.len() as f32;
+        for (kbps, zh, en) in BITRATE_PRESETS {
+            let selected = d.bitrate == kbps;
+            let (r, response) = ui.allocate_exact_size(vec2(w, 52.), Sense::click());
+            let response = response.on_hover_cursor(CursorIcon::PointingHand);
+            let hovered = response.hovered() || response.has_focus();
+            let bg = if selected {
+                t.soft
+            } else if hovered {
+                t.hover
+            } else {
+                t.panel
+            };
+            panel(
+                ui,
+                r,
+                8,
+                bg,
+                if selected || hovered {
+                    t.primary
+                } else {
+                    t.line
+                },
+            );
+            center(
+                ui,
+                r.center() - vec2(0., 9.),
+                t.t(zh, en),
+                14.,
+                if selected { t.primary } else { t.ink },
+            );
+            center(
+                ui,
+                r.center() + vec2(0., 10.),
+                format!("{} Mbps", mbps(kbps)),
+                12.,
+                t.muted,
+            );
+            if response.clicked() {
+                d.bitrate = kbps;
+            }
+        }
+    });
+    ui.horizontal(|ui| {
+        ui.label(t.t("自定义码率", "Custom bitrate"));
+        bitrate_slider(ui, t, &mut d.bitrate);
+    });
+    Grid::new("quality").spacing(vec2(20., 10.)).show(ui, |ui| {
+        ui.label(t.t("编码分辨率", "Resolution"));
+        ui.label(t.t("跟随被控端", "Match remote display"));
         ui.end_row();
-        ui.label(t.t("分辨率上限", "Resolution limit"));
-        ComboBox::from_id_salt("resolution")
-            .selected_text(&d.resolution)
-            .width(200.)
-            .show_ui(ui, |ui| {
-                for value in [
-                    "1280x720",
-                    "1920x1080",
-                    "1920x1200",
-                    "2560x1440",
-                    "2560x1600",
-                    "3440x1440",
-                    "3840x2160",
-                ] {
-                    ui.selectable_value(&mut d.resolution, value.into(), value);
-                }
-            });
-        ui.end_row();
-        ui.label(t.t("帧率", "Frame rate"));
-        ComboBox::from_id_salt("fps")
-            .selected_text(format!("{} FPS", d.fps))
-            .width(200.)
-            .show_ui(ui, |ui| {
-                for v in [30, 60, 90, 120, 144, 165, 240] {
-                    ui.selectable_value(&mut d.fps, v, format!("{v} FPS"));
-                }
-            });
-        ui.end_row();
-        ui.label(t.t("码率", "Bit rate"));
-        ui.add(
-            DragValue::new(&mut d.bitrate)
-                .range(500..=500000)
-                .speed(100.)
-                .suffix(" Kbps"),
-        );
+        ui.label(t.t("帧率 (FPS)", "Frame rate (FPS)"));
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.;
+            for v in [30, 60, 90, 120, 144, 165, 240] {
+                ui.selectable_value(&mut d.fps, v, v.to_string());
+            }
+        });
         ui.end_row();
         ui.label(t.t("声道", "Channels"));
-        ComboBox::from_id_salt("audio")
-            .selected_text(&d.audio)
-            .width(200.)
-            .show_ui(ui, |ui| {
-                for v in ["stereo", "5.1", "7.1"] {
-                    ui.selectable_value(&mut d.audio, v.into(), v);
-                }
-            });
+        ui.horizontal(|ui| {
+            for v in ["stereo", "5.1", "7.1"] {
+                let name = if v == "stereo" {
+                    t.t("立体声", "Stereo")
+                } else {
+                    v
+                };
+                ui.selectable_value(&mut d.audio, v.into(), name);
+            }
+        });
         ui.end_row();
+    });
+    ui.horizontal_wrapped(|ui| {
         ui.checkbox(&mut d.hdr, "HDR");
         ui.checkbox(&mut d.yuv444, t.t("4:4:4 色度采样", "4:4:4 chroma"));
-        ui.end_row();
     });
 }
 impl Workbench {
@@ -258,7 +415,7 @@ impl Workbench {
             return;
         }
         let ready = s.can_use(&d);
-        let size = vec2(302., 378.);
+        let size = vec2(302., 264.);
         let origin = pos2(
             (anchor.x - size.x + 14.)
                 .clamp(8., (ctx.content_rect().width() - size.x - 12.).max(8.)),
@@ -304,40 +461,33 @@ impl Workbench {
                 for (i, (icon, name)) in [
                     ("MonitorCog", t.t("设置别名", "Set alias")),
                     ("Folder", t.t("传输文件", "Transfer files")),
-                    ("AppWindow", t.t("默认应用", "Default app")),
                     ("SlidersHorizontal", t.t("串流画质", "Stream quality")),
-                    ("Gamepad2", t.t("接续游戏", "Resume game")),
-                    ("CircleStop", t.t("结束主机游戏", "Stop game")),
                     ("Trash2", t.t("删除设备", "Remove device")),
                 ]
                 .into_iter()
                 .enumerate()
                 {
-                    if matches!(i, 0 | 2 | 6) {
+                    if matches!(i, 0 | 2 | 3) {
                         line(ui, pos2(r.left() + 8., y), pos2(r.right() - 8., y), t.line);
                         y += 6.;
                     }
                     let row = rect(r.left() + 8., y, 286., 37.);
                     let interact = touch(ui, row);
-                    let enabled = ready || matches!(i, 0 | 3 | 6);
+                    let enabled = ready || matches!(i, 0 | 2 | 3);
                     if enabled && interact.hovered() {
                         fill(ui, row, 7, t.hover);
                     }
                     let fg = if !enabled {
                         t.hint
-                    } else if i == 6 {
+                    } else if i == 3 {
                         t.danger
                     } else {
                         t.text
                     };
                     t.icon(ui, icon, row.left_center() + vec2(19., 0.), 17., fg);
                     label(ui, row.left_center() + vec2(39., 0.), name, 14., fg);
-                    if i == 2 || i == 3 {
-                        let value = if i == 2 {
-                            d.app.clone()
-                        } else {
-                            format!("{} · {} FPS", d.resolution, d.fps)
-                        };
+                    if i == 2 {
+                        let value = quality_summary(&d);
                         clipped(
                             ui,
                             rect(row.left() + 150., y + 3., 129., 31.),
@@ -373,25 +523,7 @@ impl Workbench {
                 self.open(s, d, Kind::Files);
                 None
             }
-            2 => Some(if let Some(rt) = s.runtime.clone() {
-                pending(move || {
-                    let apps: Vec<String> =
-                        serde_json::from_str(&rt.request(&d, "mixr-applications", None)?)?;
-                    ensure!(
-                        apps.len() <= 65 && apps.iter().all(|app| mixr_core::valid_app(app)),
-                        "应用列表无效"
-                    );
-                    Ok(Dialog::Apps(d, apps))
-                })
-            } else {
-                Dialog::Apps(d, vec!["Desktop".into()])
-            }),
-            3 => Some(Dialog::Quality(d)),
-            4 => {
-                self.open(s, d, Kind::Playback);
-                None
-            }
-            5 => Some(Dialog::Quit(d)),
+            2 => Some(Dialog::Quality(d)),
             _ => Some(Dialog::Delete(d)),
         };
     }
@@ -447,13 +579,10 @@ impl Workbench {
             Dialog::Disable => t.t("关闭远程访问", "Disable access"),
             Dialog::Lock => t.t("离开后锁屏", "Lock on disconnect"),
             Dialog::About => t.t("关于 MIXR", "About MIXR"),
-            Dialog::Game(..) => t.t("登记本机游戏", "Register game"),
             Dialog::Address(..) => t.t("修改本机 IP", "Change IP"),
             Dialog::Plan | Dialog::Book(_) | Dialog::Cancel(_) | Dialog::Confirm(..) => {
                 t.t("整网地址规划", "Address plan")
             }
-            Dialog::Apps(..) => t.t("默认应用", "Default app"),
-            Dialog::Quit(_) => t.t("结束主机游戏", "Stop game"),
             Dialog::Wait(_) => t.t("正在处理", "Working"),
             Dialog::Message(_) => t.t("提示", "Notice"),
         };
@@ -464,7 +593,7 @@ impl Workbench {
             let mut ok=true;
             match &mut dialog{Dialog::Capture(options,value)=>{ui.radio_value(value,String::new(),t.t("自动选择","Automatic"));for choice in options.iter().filter(|o|!o.output.temporary){ui.radio_value(value,choice.output.id.clone(),&choice.output.label);}ok=s.snapshot.visitors.is_empty();}
                 Dialog::Rename(d,name)=>{ui.monospace(&d.address);ui.label(t.t("显示名称","Display name"));ui.add(TextEdit::singleline(name).char_limit(64).desired_width(f32::INFINITY));ok=!name.trim().is_empty();}
-                Dialog::Quality(d)=>{quality(ui,t,d);ok=mixr_core::valid_app(&d.app);}
+                Dialog::Quality(d)=>quality(ui,t,d),
                 Dialog::Delete(d)=>{ui.label(format!("{}  ·  {}",d.name,d.address));ui.label(t.t("从本机清除别名、画质偏好和连接缓存。对方仍保留私网登记和来访权限。","Remove the local alias, settings and cache. Enrollment and access permissions remain in place."));if self.busy(s,Some(d)){ok=false;ui.colored_label(t.danger,t.t("请先关闭相关会话。","Close active sessions first."));}}
                 Dialog::Restore(i)=>{
                     ui.label(t.t("重新添加不会恢复已删除的偏好设置。","Restoring a PC does not restore its old preferences."));
@@ -478,14 +607,6 @@ impl Workbench {
                 Dialog::Disable=>{ui.label(t.t("关闭访问会断开当前来访并恢复临时显示设置。","Current visitors will disconnect and temporary display settings will be restored."));}
                 Dialog::Lock=>{ui.label(t.t("最后一位访客离开 90 秒后锁定这台电脑。期间有新连接将取消锁定。","Lock 90 seconds after the last visitor disconnects. A new session cancels the countdown."));}
                 Dialog::About=>{ui.label(concat!("MIXR ",env!("CARGO_PKG_VERSION")," · Windows x64"));ui.label(t.t("组件来源和许可见安装目录中的 Notices 文件夹。","See the Notices folder in the installation directory for third-party licenses."));}
-                Dialog::Game(name,path)=>{
-                    ui.label(t.t("游戏名称","Game name"));ui.add(TextEdit::singleline(name).desired_width(f32::INFINITY));
-                    ui.label(t.t("本机程序路径","Application path"));ui.horizontal(|ui|{
-                        ui.add(TextEdit::singleline(path).desired_width(308.).hint_text("C:\\Games\\Game.exe"));
-                        if ui.button(t.t("浏览","Browse")).clicked(){if let Some(p)=pick_exe(){if name.is_empty(){*name=p.file_stem().unwrap_or_default().to_string_lossy().into_owned();}*path=p.to_string_lossy().into_owned();}}
-                    });
-                    ok=!name.trim().is_empty() && !path.trim().is_empty();
-                }
                 Dialog::Address(ip,automatic)=>{
                     ui.checkbox(automatic,t.t("自动分配","Automatic"));
                     ui.add_enabled(!*automatic,TextEdit::singleline(ip).desired_width(f32::INFINITY));
@@ -511,8 +632,6 @@ impl Workbench {
                     ui.checkbox(checked,t.t("确认提交以上修改","Confirm changes"));ok=*checked && !self.busy(s,None);
                 }
                 Dialog::Cancel(_)=>{ui.label(t.t("取消尚未生效的网段切换？","Cancel the pending subnet change?"));}
-                Dialog::Apps(d,apps)=>{ScrollArea::vertical().max_height(240.).show(ui,|ui|{for app in apps{ui.radio_value(&mut d.app,app.clone(),app.as_str());}});}
-                Dialog::Quit(d)=>{ui.label(format!("{} · {}",d.name,t.t("确认结束主机游戏？","Stop the game on this PC?")));}
                 Dialog::Wait(_)=>{ui.spinner();}
                 Dialog::Message(msg)=>{ui.label(msg.as_str());}
                 Dialog::Plan=>{}
@@ -521,7 +640,7 @@ impl Workbench {
             ui.with_layout(Layout::right_to_left(Align::Center),|ui|{
                 let one=matches!(dialog,Dialog::Book(_)|Dialog::About|Dialog::Wait(_)|Dialog::Message(_));
                 if !one{
-                    let danger=matches!(dialog,Dialog::Delete(_)|Dialog::Quit(_)|Dialog::Disable);
+                    let danger=matches!(dialog,Dialog::Delete(_)|Dialog::Disable);
                     confirm=ui.add_enabled(ok,Button::new(RichText::new(t.t("确认","Confirm")).color(t.on)).min_size(vec2(86.,36.)).corner_radius(8).fill(if danger{t.danger}else{t.primary})).clicked();
                 }
                 close=ui.add(Button::new(if one{t.t("关闭","Close")}else{t.t("取消","Cancel")}).min_size(vec2(86.,36.)).corner_radius(8)).clicked();
@@ -554,23 +673,24 @@ impl Workbench {
                     v.automatic_name = false;
                 });
             }
-            Dialog::Quality(d) | Dialog::Apps(d, _) => {
-                s.change(&d, |v| {
-                    v.app = d.app.clone();
-                    v.bitrate = d.bitrate;
-                    v.resolution = d.resolution.clone();
-                    v.audio = d.audio.clone();
-                    v.fps = d.fps;
-                    v.yuv444 = d.yuv444;
-                    v.hdr = d.hdr;
-                });
+            Dialog::Quality(d) => {
+                if !self.video.apply_quality(&d) {
+                    s.change(&d, |v| copy_quality(v, &d));
+                }
             }
             Dialog::Delete(d) => {
                 if !self.busy(s, Some(&d))
                     && p.devices.iter().any(|v| same(v, &d))
                     && p.remove(&d.address).is_ok()
+                    && s.save(p)
+                    && !s.preview
+                    && let Err(error) = files::forget(&d)
                 {
-                    s.save(p);
+                    let message = t.t(
+                        "设备已删除，未能清除文件传输偏好。",
+                        "Device removed, but file transfer preferences could not be cleared.",
+                    );
+                    s.notice = format!("{message} {error}");
                 }
             }
             Dialog::Restore(i) => {
@@ -589,13 +709,6 @@ impl Workbench {
                 p.block_incoming = true;
                 s.save(p);
             }
-            Dialog::Game(name, path) => {
-                if let Some(rt) = &s.runtime {
-                    if let Err(e) = rt.register(name, path) {
-                        s.notice = e.to_string();
-                    }
-                }
-            }
             Dialog::Address(ip, automatic) => {
                 if let Some(rt) = &s.runtime {
                     rt.set_address((!automatic).then_some(ip));
@@ -611,34 +724,38 @@ impl Workbench {
                     self.dialog = Some(request_plan(rt, Some(v), true));
                 }
             }
-            Dialog::Quit(d) => {
-                if let Some(rt) = s.runtime.clone() {
-                    self.dialog = Some(pending(move || {
-                        rt.request(&d, "mixr-stop-application", None)?;
-                        Ok(Dialog::Message("已请求结束游戏。".into()))
-                    }));
-                }
-            }
             _ => {}
         }
     }
 }
 
-fn pick_exe() -> Option<PathBuf> {
-    use windows_sys::Win32::UI::Controls::Dialogs::*;
-    let mut buf = [0u16; 4096];
-    let mut picker = OPENFILENAMEW {
-        lStructSize: size_of::<OPENFILENAMEW>() as u32,
-        lpstrFilter: windows_sys::core::w!("Windows\0*.exe\0"),
-        lpstrFile: buf.as_mut_ptr(),
-        nMaxFile: 4096,
-        Flags: OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR,
-        ..Default::default()
-    };
-    if unsafe { GetOpenFileNameW(&mut picker) } == 0 {
-        return None;
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn slider_covers_stream_limits_and_presets() {
+        let rates: Vec<_> = bitrate_steps().collect();
+        assert_eq!(rates.first(), Some(BITRATE_KBPS.start()));
+        assert_eq!(rates.last(), Some(BITRATE_KBPS.end()));
+        assert!(rates.windows(2).all(|pair| pair[0] < pair[1]));
+        for (kbps, _, _) in BITRATE_PRESETS {
+            assert!(rates.contains(&kbps));
+        }
+        assert_eq!(&rates[..3], &[500, 600, 700]);
+        assert_eq!(quality_summary(&Device::default()), "20 Mbps · 60 FPS");
     }
-    Some(PathBuf::from(String::from_utf16_lossy(
-        buf.split(|u| *u == 0).next()?,
-    )))
+
+    #[test]
+    fn legacy_adaptive_profile_keeps_its_rate_as_a_fixed_target() {
+        let d: Device =
+            serde_json::from_str(r#"{"AdaptiveBitrate":true,"Bitrate":12345}"#).unwrap();
+        assert_eq!(quality_summary(&d), "12.345 Mbps · 60 FPS");
+        assert!(
+            serde_json::to_value(d)
+                .unwrap()
+                .get("AdaptiveBitrate")
+                .is_none()
+        );
+    }
 }

@@ -9,6 +9,9 @@ use std::{
 };
 use windows_service::{service::*, service_manager::*};
 use windows_sys::Win32::{
+    Foundation::{
+        ERROR_ACCESS_DENIED, ERROR_LOCK_VIOLATION, ERROR_SHARING_VIOLATION, ERROR_USER_MAPPED_FILE,
+    },
     Security::{Authorization::*, *},
     System::{Com::CoTaskMemFree, Services::SetServiceObjectSecurity},
     UI::Shell::*,
@@ -73,6 +76,57 @@ fn lookup(manager: &ServiceManager, access: ServiceAccess) -> Result<Option<Serv
         "同名显示服务不是当前 MIXR 安装"
     );
     Ok(Some(service))
+}
+
+// The on-demand broker can remain idle for 25 seconds after the desktop
+// releases a lease. Let the device detach, then stop the verified idle service
+// instead of treating that idle interval as an active lease.
+fn stop_idle(service: &Service, image: &Path) -> Result<()> {
+    use std::{
+        os::windows::fs::OpenOptionsExt,
+        time::{Duration, Instant},
+    };
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut requested = false;
+    loop {
+        match service.query_status()?.current_state {
+            ServiceState::Stopped => {
+                // SCM can report Stopped just before Windows releases the
+                // executable mapping. Check without writing to the image.
+                match fs::File::options()
+                    .read(true)
+                    .write(true)
+                    .share_mode(0)
+                    .open(image)
+                {
+                    Ok(_) => return Ok(()),
+                    Err(e)
+                        if matches!(
+                            e.raw_os_error().map(|code| code as u32),
+                            Some(
+                                ERROR_ACCESS_DENIED
+                                    | ERROR_SHARING_VIOLATION
+                                    | ERROR_LOCK_VIOLATION
+                                    | ERROR_USER_MAPPED_FILE
+                            )
+                        ) => {}
+                    Err(e) => return Err(e.into()),
+                }
+            }
+            ServiceState::StopPending | ServiceState::StartPending => {}
+            _ if !requested && super::service::free()? => match service.stop() {
+                Ok(_) => requested = true,
+                Err(windows_service::Error::Winapi(e))
+                    if matches!(e.raw_os_error(), Some(1061 | 1062)) => {}
+                Err(e) => return Err(e.into()),
+            },
+            _ => {}
+        }
+        if Instant::now() >= deadline {
+            bail!("等待 MIXR 显示服务释放设备超时。");
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
 }
 pub(super) fn broker_idle() -> Result<bool> {
     let scm = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)?;
@@ -197,12 +251,9 @@ pub fn install(driver_dir: &Path, broker: &Path, broker_sha256: &str) -> Result<
     let mut installed = lookup(&manager, ServiceAccess::ALL_ACCESS)?;
     let fresh = installed.is_none();
     let backup = if let Some(s) = installed.as_ref() {
-        ensure!(
-            s.query_status()?.current_state == ServiceState::Stopped,
-            "显示租约仍在使用中"
-        );
         consent::protected(&destination)?;
         ensure!(consent::plain(&destination)?.len() <= 64 * 1024 * 1024);
+        stop_idle(s, &destination)?;
         Some(fs::read(&destination)?)
     } else {
         ensure!(!destination.try_exists()?, "服务目标文件已存在，拒绝覆盖");
@@ -286,17 +337,7 @@ pub fn uninstall() -> Result<()> {
     let destination = image()?;
     consent::protected(destination.parent().context("服务目录无效")?)?;
     consent::protected(&destination)?;
-    if service.query_status()?.current_state != ServiceState::Stopped {
-        ensure!(!device::present(device::ROOT)?, "显示设备正被使用");
-        service.stop()?;
-        let start = std::time::Instant::now();
-        while service.query_status()?.current_state != ServiceState::Stopped {
-            if start.elapsed().as_secs() > 6 {
-                bail!("等待显示服务停止超时");
-            }
-            std::thread::sleep(std::time::Duration::from_millis(100));
-        }
-    }
+    stop_idle(&service, &destination)?;
     service.delete()?;
     drop(service);
     fs::remove_file(destination)?;

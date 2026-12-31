@@ -1,10 +1,18 @@
 //! Windows installer back end. No installation, enrollment or service calls
 //! are made by either the package builder or the local inspection path.
+mod backup;
+mod cable;
+pub use cable::AudioSetup;
+#[path = "../../../build-support/cable.rs"]
+mod cable_package;
+mod enrollment;
+pub use enrollment::EnrollmentPlan;
 mod location;
 mod network_image;
 mod os;
 mod package;
 mod transaction;
+mod workbench;
 use anyhow::{Context, Result, bail, ensure};
 use location::Destination;
 pub use location::{directory, installed_directory, validate_directory};
@@ -22,7 +30,6 @@ use serde_json::{Value, json};
 use std::{
     fs,
     io::Write,
-    os::windows::fs::OpenOptionsExt,
     path::{Path, PathBuf},
 };
 use transaction::{Transaction, regular};
@@ -32,23 +39,18 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 const SETUP: &str = "MIXR-Setup.exe";
 
 pub struct Info {
+    // Reuse exactly the bytes checked before consent, including for a retry.
+    // The private grant remains in a Zeroizing buffer, never in wizard text.
+    payload: Payload,
+    pub enrollment: EnrollmentPlan,
     pub previous: Option<String>,
     pub registered: bool,
     pub bytes: u64,
     pub expires: Option<i64>,
     pub name: String,
 }
-fn credentials(home: &Path, legacy: bool) -> Result<bool> {
-    for name in [
-        if legacy { "identity.v1" } else { "identity.v2" },
-        "membership.v1",
-        "network-identity.v1",
-    ] {
-        if !regular(&home.join(name))? {
-            return Ok(false);
-        }
-    }
-    Ok(true)
+pub fn cable_license() -> String {
+    include_str!("../../../licenses/VB-CABLE.txt").to_owned()
 }
 fn profile(home: &Path) -> Result<Profile> {
     let file = home.join("profile.v1");
@@ -90,7 +92,12 @@ pub fn display_revoked() -> bool {
 
 fn initial_display(record: Option<&Value>, env: Platform) -> bool {
     match record {
-        Some(r) => r["displayRevoked"] != true && r["displayEnabled"] != false,
+        Some(r) => {
+            r["displayRevoked"] != true
+                && r["displayEnabled"]
+                    .as_bool()
+                    .unwrap_or_else(|| !env.server || r["superScreen"].is_string())
+        }
         None => !env.server && !env.remote && env.local_display,
     }
 }
@@ -102,6 +109,12 @@ fn display_choice(record: Option<&Value>, requested: bool) -> (bool, bool) {
     (requested && !revoked, revoked)
 }
 
+// Prior versions reused third-party cables too. Neither the package on disk
+// nor the presence of a working adapter proves who installed it.
+fn managed_audio(record: Option<&Value>) -> bool {
+    record.is_some_and(|r| r["rustVersion"].is_string() && r["audioManaged"] == true)
+}
+
 /// Initial form values only. The worker rechecks ownership and display consent.
 pub fn preferences() -> (String, bool, bool, bool) {
     let p = vault::home()
@@ -110,6 +123,7 @@ pub fn preferences() -> (String, bool, bool, bool) {
     let (shortcut, display) = match location::registration() {
         Ok(Some(record)) => {
             let shortcut = os::link().is_ok_and(|link| {
+                let link = link_name(&link, link_index(Some(&record)));
                 regular(&link).unwrap_or(false)
                     && record["application"].as_str().is_some_and(|dir| {
                         os::shortcut_for(&link, Path::new(dir))
@@ -121,13 +135,6 @@ pub fn preferences() -> (String, bool, bool, bool) {
         _ => (true, initial_display(None, platform())),
     };
     (p.local_name, p.block_incoming, shortcut, display)
-}
-pub fn busy() -> bool {
-    location::registration().ok().flatten().is_some_and(|r| {
-        r["application"]
-            .as_str()
-            .is_some_and(|app| idle(Path::new(app)).is_err())
-    })
 }
 pub fn network_online() -> bool {
     os::state().is_ok_and(|dir| {
@@ -146,12 +153,6 @@ fn live_status(path: &Path) -> Result<bool> {
 }
 /// Read-only checks before the consent step. Repeated under the installation
 /// lock before any service or registration can be changed.
-pub fn check_services() -> Result<()> {
-    let existing = location::registration()?;
-    installation_service(existing.as_ref())?;
-    Ok(())
-}
-
 fn installation_service(
     record: Option<&Value>,
 ) -> Result<(
@@ -177,30 +178,28 @@ fn installation_service(
 }
 pub fn inspect() -> Result<Info> {
     let payload = Payload::read()?;
+    let staging = cable::check(&payload.files[cable_package::ARCHIVE])?;
     let home = vault::home()?;
-    let legacy = home.with_file_name("MIXR");
-    let registered = credentials(&home, false)? || credentials(&legacy, true)?;
-    payload.validate(registered)?;
-    let name = existing_profile(&home)?.local_name;
+    let record = location::registration()?;
+    let prepared = enrollment::inspect(&home, &os::state()?, record.as_ref(), &user_sid()?)?;
+    let registered = prepared.plan.registered();
+    payload.validate(registered).with_context(|| {
+        if prepared.plan.requires_confirmation() {
+            "原设备证书缺失。请恢复原用户资料，或使用有效的个人安装包，确认后作为新设备登记。"
+        } else {
+            "请检查安装包登记授权。"
+        }
+    })?;
+    let name = prepared.profile.local_name;
     Ok(Info {
+        enrollment: prepared.plan,
         previous: previous()?,
         registered,
         name,
-        bytes: payload.files.values().map(|v| v.len() as u64).sum(),
+        bytes: payload.files.values().map(|v| v.len() as u64).sum::<u64>() + staging,
         expires: payload.expires,
+        payload,
     })
-}
-fn idle(app: &Path) -> Result<()> {
-    let file = app.join("MIXR.exe");
-    if regular(&file)? {
-        let _handle = fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .share_mode(0)
-            .open(file)
-            .context("请结束活动会话并退出 MIXR 后重试。")?;
-    }
-    Ok(())
 }
 fn ownership(path: &Path, owner: &str) -> Result<Option<Value>> {
     if !regular(path)? {
@@ -250,6 +249,87 @@ fn protected_directory(root: &Path, path: &Path, sid: &str) -> Result<()> {
     }
     Ok(())
 }
+// Remember only a number. A registration can never redirect elevated
+// shortcut writes to an arbitrary name or directory.
+fn link_index(record: Option<&Value>) -> u64 {
+    record
+        .and_then(|v| v["shortcutIndex"].as_u64())
+        .unwrap_or(1)
+}
+fn link_name(base: &Path, index: u64) -> PathBuf {
+    if index > 1 {
+        base.with_file_name(format!("MIXR ({index}).lnk"))
+    } else {
+        base.to_owned()
+    }
+}
+struct Shortcut {
+    path: PathBuf,
+    index: u64,
+    owned: bool,
+}
+fn choose_shortcut(base: &Path, previous: Option<&Value>, wanted: bool) -> Result<Shortcut> {
+    let index = link_index(previous);
+    let path = link_name(base, index);
+    let prior = previous.and_then(|r| r["application"].as_str());
+    let owned = regular(&path).unwrap_or(false)
+        && prior.is_some_and(|dir| os::shortcut_for(&path, Path::new(dir)).unwrap_or(false));
+    if !wanted || owned {
+        return Ok(Shortcut { path, index, owned });
+    }
+    // Preserve a user's unrelated file, link, or folder. Prefer our previous
+    // name on repair, even if a lower-numbered name has become available.
+    for index in std::iter::once(index).chain(1..=1000) {
+        let path = link_name(base, index);
+        match path.symlink_metadata() {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(Shortcut {
+                    path,
+                    index,
+                    owned: false,
+                });
+            }
+            Err(e) => return Err(e).context("无法检查桌面快捷方式。"),
+            Ok(_) => {}
+        }
+    }
+    bail!("桌面没有可用的 MIXR 快捷方式名称，请取消创建快捷方式后重试。")
+}
+/// A running desktop is expected during preflight. Only the confirmed
+/// worker asks it to exit, under the machine-wide installation lock.
+fn targets(
+    app: &Path,
+    previous: Option<&Value>,
+    shortcut: bool,
+) -> Result<(Shortcut, Option<String>)> {
+    let prior_app = previous
+        .and_then(|r| r["application"].as_str())
+        .map(Path::new);
+    let link = choose_shortcut(&os::link()?, previous, shortcut)?;
+    let old_start = os::startup_value()?;
+    if let Some(entry) = &old_start {
+        ensure!(
+            entry.eq_ignore_ascii_case(&os::tray(app))
+                || prior_app.is_some_and(|p| entry.eq_ignore_ascii_case(&os::tray(p))),
+            "已有不同的 MIXR 登录启动项。"
+        );
+    }
+
+    Ok((link, old_start))
+}
+pub fn check_target(app: &Path, shortcut: bool, display: bool) -> Result<()> {
+    let old = location::registration()?;
+    installation_service(old.as_ref())?;
+    targets(app, old.as_ref(), shortcut)?;
+    if display {
+        ensure!(
+            platform().local_display && !display_revoked(),
+            "当前会话无法授予超级屏许可，请返回安装选项取消显示组件。"
+        );
+    }
+    Ok(())
+}
+
 fn old_address(sys: &Path) -> Result<Option<String>> {
     let path = sys.join("node.json");
     if !regular(&path)? {
@@ -266,6 +346,7 @@ fn old_address(sys: &Path) -> Result<Option<String>> {
         .filter(|s| mixr_core::valid_address(s))
         .map(str::to_owned))
 }
+/// Returns any audio driver notices for the completion page.
 pub fn install(
     app: PathBuf,
     name: String,
@@ -273,11 +354,14 @@ pub fn install(
     block_incoming: bool,
     shortcut: bool,
     display: bool,
+    approved: EnrollmentPlan,
+    info: &Info,
     progress: impl Fn(u32, String),
-) -> Result<()> {
+) -> Result<AudioSetup> {
     let _guard = os::lock()?;
-    progress(3, "正在核对安装文件…".into());
-    let payload = Payload::read()?;
+    progress(3, "正在核对安装授权…".into());
+    approved.authorize(info.enrollment)?;
+    let payload = &info.payload;
     progress(8, "正在检查安装环境…".into());
     let sid = user_sid()?;
     let home = vault::home()?;
@@ -288,7 +372,6 @@ pub fn install(
             require_protected(path)?;
         }
     }
-    idle(&app)?;
     if let Some(ref old) = previous()? {
         ensure!(version(old) <= version(VERSION), "不允许降级安装。")
     }
@@ -304,35 +387,23 @@ pub fn install(
         .as_ref()
         .and_then(|v| v["application"].as_str())
         .map(Path::new);
-    if let Some(prior) = prior_app
-        && prior != app
-    {
-        idle(prior)?;
-    }
-    let link = os::link()?;
-    let has_link = regular(&link)?;
-    let owned_link =
-        has_link && prior_app.is_some_and(|dir| os::shortcut_for(&link, dir).unwrap_or(false));
-    ensure!(
-        !shortcut || !has_link || owned_link,
-        "已有同名桌面快捷方式，取消创建快捷方式后可重试。"
-    );
-    let old_start = os::startup_value()?;
-    if let Some(entry) = &old_start {
+    let (desktop, old_start) = targets(&app, old_record.as_ref(), shortcut)?;
+    let checked = enrollment::inspect(&home, &sys, old_record.as_ref(), &sid)?;
+    let approved = approved.handover(checked.plan)?;
+    let registered = approved.registered();
+    payload.validate(registered)?;
+    if display {
         ensure!(
-            entry.eq_ignore_ascii_case(&os::tray(&app))
-                || prior_app.is_some_and(|p| entry.eq_ignore_ascii_case(&os::tray(p))),
-            "已有不同的 MIXR 登录启动项。"
+            platform().local_display && !display_revoked(),
+            "显示许可已改变，请返回安装选项重新检查。"
         );
     }
-    os::plain(&home)?;
-    os::plain(&home.with_file_name("MIXR"))?;
-    if !credentials(&home, false)? {
-        identity::import_legacy()?;
-    }
-    let registered = credentials(&home, false)?;
-    payload.validate(registered)?;
-    let mut p = profile(&home)?;
+    progress(9, "正在关闭 MIXR 并释放占用的文件…".into());
+    let _workbench = workbench::close(old_record.as_ref(), &sid)?;
+    let current = ownership(&record, &sid)?;
+    let prepared = enrollment::inspect(&home, &sys, current.as_ref(), &sid)?;
+    let approved = approved.handover(prepared.plan)?;
+    let mut p = prepared.profile.clone();
     p.local_name = name.trim().to_owned();
     ensure!(
         !p.local_name.chars().any(char::is_control),
@@ -341,34 +412,37 @@ pub fn install(
     p.block_incoming = block_incoming;
     p.english = english;
     p.validate()?;
-    if let Some(ref old) = old_record {
-        ensure!(registered, "未找到已有设备证书，无法接管已安装的服务。");
-        let current = Identity::read(&home.join("identity.v2"))?.fingerprint();
-        ensure!(
-            matches_owner(old, &current, &p),
-            "设备证书与现有安装不匹配。"
-        );
-    }
     fs::create_dir_all(&home)?;
     let mut tx = Transaction::new();
+    let mut audio = AudioSetup::default();
     let (mut running, mut started, mut created, mut rules, mut catalog) =
         (false, false, false, false, false);
     let result = (|| -> Result<()> {
         // Confirm the disk and ACLs before attempting a remote enrollment.
         destination.prepare(&sid)?;
-        if registered {
-            tx.capture(&home.join("profile.v1"))?;
-            tx.capture(&home.join("membership.v1"))?;
+        os::mkdir(&sys, Some(&sid))?;
+        if approved.requires_confirmation() {
+            progress(10, "正在加密备份旧版登记资料…".into());
         }
+        let stage = prepared.stage(&sys, &home, approved)?;
+        // No ticket for an existing device. A replacement must be a distinct
+        // device/lease pair authorized by the actual enrollment service.
         progress(12, "正在登记并核对设备身份…".into());
-        // Keep freshly issued credentials for a retry after a lost response.
-        // A local installation rollback cannot revoke an accepted cloud grant.
-        p = identity::enroll(if registered { "" } else { &payload.ticket }, p.clone())?;
-        let fp = Identity::read(&home.join("identity.v2"))?.fingerprint();
-        let config = Zeroizing::new(serde_json::to_vec(&identity::network_config(&p)?)?);
+        let p = identity::enroll_at(
+            stage.path(),
+            if registered { "" } else { &payload.ticket },
+            p,
+        )?;
+        let fp = Identity::read(&stage.path().join("identity.v2"))?.fingerprint();
+        let config = Zeroizing::new(serde_json::to_vec(&identity::network_config_at(
+            stage.path(),
+            &p,
+        )?)?);
         progress(35, "正在准备受保护的程序目录…".into());
         os::mkdir(&bin, None)?;
-        os::mkdir(&sys, Some(&sid))?;
+        // No service stop or publication if the local inputs changed during registration.
+        let current = ownership(&record, &sid)?;
+        approved.authorize(enrollment::inspect(&home, &sys, current.as_ref(), &sid)?.plan)?;
         if let Some(s) = &network {
             running = os::stop(s, image)?;
         }
@@ -382,9 +456,12 @@ pub fn install(
         protected_file(&mut tx, &bin.join("wintun.dll"), &payload.files[TUN], None)?;
         protected_file(&mut tx, &sys.join("node.json"), &config, None)?;
         let (display, revoked) = display_choice(old_record.as_ref(), display);
-        let data = json!({"owner":sid,"application":app,"fingerprint":fp,
+        let mut audio_managed = managed_audio(old_record.as_ref());
+        let mut data = json!({"owner":sid,"application":app,"fingerprint":fp,
             "displayRevoked":revoked, "displayEnabled":display,
-            "rustVersion":VERSION, "networkImage":image.name(),"desktopShortcut":shortcut,"payload":payload.files.keys().collect::<Vec<_>>()});
+            "audioManaged":audio_managed,
+            "rustVersion":VERSION, "networkImage":image.name(),"desktopShortcut":shortcut,
+            "shortcutIndex":desktop.index,"payload":payload.files.keys().collect::<Vec<_>>()});
         protected_file(&mut tx, &record, &serde_json::to_vec(&data)?, Some(&sid))?;
         progress(60, "正在设置网络服务和私网范围…".into());
         rules = true;
@@ -410,11 +487,15 @@ pub fn install(
             ),
             "网络服务未能启动。"
         );
+        stage.publish(&mut tx, &home)?;
         progress(77, "正在登记程序和快捷方式…".into());
-        if shortcut || owned_link {
+        if shortcut || desktop.owned {
+            let link = desktop.path;
             if regular(&link)? {
                 ensure!(
-                    prior_app.is_some_and(|dir| os::shortcut_for(&link, dir).unwrap_or(false)),
+                    desktop.owned
+                        && prior_app
+                            .is_some_and(|dir| os::shortcut_for(&link, dir).unwrap_or(false)),
                     "桌面快捷方式已被其他程序更改。"
                 );
             }
@@ -426,8 +507,19 @@ pub fn install(
         catalog = true;
         os::record(&app, Some(VERSION))?;
         os::startup(Some(&os::tray(&app)))?;
+        progress(85, "正在配置 Mixr 虚拟设备（VB-CABLE）…".into());
+        // Shared drivers outlive an app rollback or uninstall. Never remove
+        // a device that might be used by other applications.
+        let (status, installed) = cable::ensure_ready(&bin, &payload.files[cable_package::ARCHIVE])
+            .context("未能配置 Mixr 虚拟设备（VB-CABLE）")?;
+        audio = status;
+        if installed && !audio_managed {
+            audio_managed = true;
+            data["audioManaged"] = json!(true);
+            protected_file(&mut tx, &record, &serde_json::to_vec(&data)?, Some(&sid))?;
+        }
         progress(90, "正在处理按需显示许可…".into());
-        // The display installer owns its own rollback. It is the final operation.
+        // The display installer owns its own rollback. It is the last fallible step.
         if display {
             mixr_display::install(
                 &app.join(DRIVERS).components().collect::<PathBuf>(),
@@ -437,6 +529,10 @@ pub fn install(
         } else if bin.join("MIXR.DisplayLease.exe").try_exists()? {
             mixr_display::uninstall()?;
         }
+        stage.finish();
+        audio.localize(audio_managed, || {
+            mixr_media::localize_virtual_audio(english)
+        });
         Ok(())
     })();
     if let Err(error) = result {
@@ -486,7 +582,7 @@ pub fn install(
         bail!("{error:#}。恢复时遇到问题 {}", warnings.join("，"));
     }
     progress(100, "安装完成。".into());
-    Ok(())
+    Ok(audio)
 }
 
 pub fn uninstall() -> Result<()> {
@@ -503,8 +599,8 @@ pub fn uninstall() -> Result<()> {
             && existing["rustVersion"].is_string(),
         "此卸载程序与当前安装不匹配。"
     );
-    idle(&app)?;
     let (service, image) = os::network(Some(&existing))?;
+    let _workbench = workbench::close(Some(&existing), &user_sid()?)?;
     if bin.join("MIXR.DisplayLease.exe").try_exists()? {
         mixr_display::uninstall()?;
     }
@@ -514,7 +610,7 @@ pub fn uninstall() -> Result<()> {
     }
     os::firewall(&app, None, image)?;
     if existing["desktopShortcut"] == true {
-        let link = os::link()?;
+        let link = link_name(&os::link()?, link_index(Some(&existing)));
         if regular(&link)? && os::shortcut_for(&link, &app).unwrap_or(false) {
             fs::remove_file(link)?;
         }
@@ -539,7 +635,7 @@ pub fn uninstall() -> Result<()> {
                 parent = p.parent();
             }
             require_protected(&file)?;
-            fs::remove_file(&file)?;
+            transaction::release(|| fs::remove_file(&file))?;
         }
     }
     if os::startup_value()?
@@ -549,6 +645,11 @@ pub fn uninstall() -> Result<()> {
         os::startup(None)?;
     }
     os::record(&app, None)?;
+    // Leave the shared driver in place. The media layer only resets labels
+    // which still match one of MIXR's names, preserving user renames.
+    if managed_audio(Some(&existing)) {
+        let _ = mixr_media::reset_virtual_audio_names();
+    }
     fs::remove_file(record)?;
     remove_folders(&app);
     let setup = app.join(SETUP);
@@ -684,6 +785,7 @@ fn remove_folders(app: &Path) {
         "modules/Display/Driver/x64",
         DRIVERS,
         "modules/Display",
+        "modules/Audio",
         "modules/Network",
         "modules",
         "Notices",
@@ -694,6 +796,42 @@ fn remove_folders(app: &Path) {
 #[cfg(test)]
 mod ownership_tests {
     use super::*;
+    #[test]
+    fn only_explicit_rust_installation_records_own_the_audio_names() {
+        assert!(!managed_audio(None));
+        for record in [
+            json!({"rustVersion":"0.6.4","payload":[cable_package::ARCHIVE]}),
+            json!({"rustVersion":"0.6.4","audioManaged":"true"}),
+            json!({"rustVersion":"0.6.4","audioManaged":false}),
+            json!({"audioManaged":true}),
+        ] {
+            assert!(!managed_audio(Some(&record)));
+        }
+        assert!(managed_audio(Some(
+            &json!({"rustVersion":"0.6.4","audioManaged":true})
+        )));
+    }
+    #[test]
+    fn unrelated_desktop_items_survive_install_and_repair() -> Result<()> {
+        let dir = test_dir()?;
+        let base = dir.path().join("MIXR.lnk");
+        fs::write(&base, b"keep")?;
+        fs::create_dir(link_name(&base, 2))?;
+        let selected = choose_shortcut(&base, None, true)?;
+        assert_eq!(selected.index, 3);
+        assert_eq!(selected.path, dir.path().join("MIXR (3).lnk"));
+        assert!(!selected.owned);
+        assert_eq!(fs::read(&base)?, b"keep");
+        assert!(!choose_shortcut(&base, None, false)?.owned);
+        let record = json!({"shortcutIndex": selected.index});
+        fs::remove_file(&base)?;
+        assert_eq!(
+            choose_shortcut(&base, Some(&record), true)?.path,
+            selected.path
+        );
+        assert_eq!(link_index(Some(&json!({"shortcutIndex":"../other"}))), 1);
+        Ok(())
+    }
     #[test]
     fn detects_windows_build_without_starting_a_service() {
         let info = platform();
@@ -737,8 +875,17 @@ mod ownership_tests {
         let explicit = json!({"displayRevoked":true});
         assert!(!initial_display(Some(&explicit), desktop));
         assert_eq!(display_choice(Some(&explicit), true), (false, true));
-        assert!(initial_display(
+        // C# registrations may have no displayEnabled field at all.
+        assert!(!initial_display(
             Some(&json!({"displayRevoked":false})),
+            server
+        ));
+        assert!(initial_display(
+            Some(&json!({"displayRevoked":false,"superScreen":"prior-grant"})),
+            server
+        ));
+        assert!(initial_display(
+            Some(&json!({"displayEnabled":true})),
             server
         ));
     }
@@ -790,19 +937,5 @@ mod ownership_tests {
         let current = json!({"rustVersion":VERSION,"fingerprint":fingerprint});
         assert!(matches_owner(&current, &fingerprint, &p));
         assert!(!matches_owner(&current, &"B".repeat(64), &p));
-    }
-    #[test]
-    fn incomplete_identity_is_not_registered() -> Result<()> {
-        let tmp = test_dir()?;
-        for file in ["membership.v1", "identity.v1"] {
-            fs::write(tmp.path().join(file), b"data")?;
-        }
-        assert!(!credentials(tmp.path(), true)?);
-        fs::write(tmp.path().join("network-identity.v1"), b"data")?;
-        assert!(credentials(tmp.path(), true)?);
-        assert!(!credentials(tmp.path(), false)?);
-        fs::write(tmp.path().join("identity.v2"), b"data")?;
-        assert!(credentials(tmp.path(), false)?);
-        Ok(())
     }
 }

@@ -176,6 +176,9 @@ impl GameReceiver {
     pub fn live(&self) -> bool {
         self.live
     }
+    pub fn sample_loss(&mut self) -> Option<f64> {
+        self.assembler.sample_loss()
+    }
     /// Video is consumed by the local decoder. DatagramControl must go back
     /// over TLS. On error drop this receiver and send DatagramControl(4).
     pub fn poll(&mut self) -> io::Result<Option<Frame>> {

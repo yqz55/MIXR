@@ -34,6 +34,17 @@ pub fn collect(root: &Path) -> Result<String> {
         "AGPL-3.0.txt",
         "LGPL-3.0.txt",
         "Amyuni.txt",
+        "VB-CABLE.txt",
+        "AMF.txt",
+        "FFmpeg.md",
+        "GCC-Runtime.txt",
+        "GPL-2.0.txt",
+        "LGPL-2.1.txt",
+        "NVENC.txt",
+        "oneVPL.txt",
+        "WinPthreads.txt",
+        "x264.txt",
+        "x265.txt",
     ] {
         let body = fs::read_to_string(root.join("licenses").join(name))?;
         writeln!(result, "\n----- {name} -----\n{body}")?;
@@ -166,6 +177,8 @@ mod tests {
             "NotoSansSC-OFL.txt",
             "Geist-OFL.txt",
             "Recovery-LICENSE.txt",
+            "VB-CABLE.txt",
+            "www.vb-cable.com",
             "rustls-rustcrypto v",
             "eframe v",
             "x25519-dalek v",

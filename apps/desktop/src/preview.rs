@@ -1,5 +1,26 @@
 //! Design fixtures. Only entered with --preview. No vault, service, network or disk browsing.
 use crate::*;
+
+pub fn is_session(page: &str) -> bool {
+    matches!(
+        page,
+        "session"
+            | "displays"
+            | "displays-compact"
+            | "displays-dark"
+            | "displays-detached"
+            | "fullscreen-displays"
+            | "fullscreen-single"
+            | "sound"
+            | "screen"
+            | "offline"
+            | "fullscreen"
+            | "fullscreen-controls"
+            | "fullscreen-pointer"
+            | "fullscreen-quality"
+    )
+}
+
 fn device(name: &str, suffix: usize, laptop: bool) -> Device {
     Device {
         name: name.into(),
@@ -11,8 +32,8 @@ fn device(name: &str, suffix: usize, laptop: bool) -> Device {
 pub fn setup(s: &mut Store, w: &mut Workbench, page: &str) {
     let profile = &mut s.snapshot.profile;
     profile.local_name = "Studio PC".into();
-    profile.dark_mode = page == "dark";
-    profile.english = profile.dark_mode;
+    profile.dark_mode = matches!(page, "dark" | "displays-dark");
+    profile.english = page == "dark";
     profile.devices = vec![
         device("工作室", 4, true),
         device("书房 Windows", 3, false),
@@ -57,9 +78,9 @@ pub fn setup(s: &mut Store, w: &mut Workbench, page: &str) {
                 id: 1,
                 address: "10.77.84.3".into(),
                 name: "书房 Windows".into(),
-                kind: Kind::Desktop,
-                rights: 7,
-                caps: 7,
+                kind: Kind::Playback,
+                rights: rights::ALL,
+                caps: rights::ALL,
                 seconds: 1122,
             });
         }
@@ -73,44 +94,89 @@ pub fn setup(s: &mut Store, w: &mut Workbench, page: &str) {
         }
         "files" | "conflict" => {
             let mut f = files::Window::open(s, device("书房 Windows", 3, false));
-            let item = |name: &str, kb: u64| Entry {
-                name: name.into(),
-                folder: kb == 0,
-                bytes: kb * 1024,
-                modified: 0,
-            };
-            f.local = files::Pane {
-                path: r"C:\用户\桌面".into(),
-                rows: vec![
-                    item("素材", 0),
-                    item("归档", 0),
-                    item("参考图.png", 4710),
-                    item("剪辑预览.mp4", 240 * 1024),
-                    item("项目说明.pdf", 580),
-                ],
-                selected: Some(3),
-            };
-            f.remote = files::Pane {
-                path: r"D:\工作资料\项目".into(),
-                rows: vec![
-                    item("共享文件夹", 0),
-                    item("收件箱", 0),
-                    item("项目备份.zip", 186 * 1024),
-                    item("交接清单.pdf", 380),
-                ],
-                selected: None,
-            };
-            f.filename = "剪辑预览.mp4".into();
-            f.progress = Some((156 << 20, 240 << 20));
-            f.conflict = page == "conflict";
-            if f.conflict {
-                f.upload = false;
-                f.filename = "交接清单.pdf".into();
-                f.local.rows[4].name = f.filename.clone();
+            use mixr_transfer::{Place, PlaceKind::*};
+            f.model.places = [
+                (Drive, r"C:\", "Win (C:)"),
+                (Drive, r"D:\", "Data (D:)"),
+                (Drive, r"E:\", "work (E:)"),
+                (Desktop, r"C:\Users\Studio\Desktop", "桌面"),
+                (Documents, r"C:\Users\Studio\Documents", "文档"),
+                (Pictures, r"C:\Users\Studio\Pictures", "图片"),
+                (Videos, r"C:\Users\Studio\Videos", "视频"),
+                (Music, r"C:\Users\Studio\Music", "音乐"),
+                (Downloads, r"C:\Users\Studio\Downloads", "下载"),
+            ]
+            .into_iter()
+            .map(|(kind, path, label)| Place {
+                kind,
+                path: path.into(),
+                label: label.into(),
+            })
+            .collect();
+            f.model.list(r"C:\Users\Studio\Desktop".into());
+            if page == "conflict" {
+                f.model.conflict = true;
+                f.model.upload = false;
+                f.model.filename = "使用说明.pdf".into();
             }
             w.files.push(f);
         }
-        "session" | "screen" | "offline" | "fullscreen" => w.video.preview(s, page),
+        _ if is_session(page) => w.video.preview(s, page),
         _ => {}
     }
+}
+
+pub(crate) fn file_listing(path: &str, places: &[mixr_transfer::Place]) -> Vec<Entry> {
+    if path.is_empty() {
+        return places
+            .iter()
+            .filter(|p| p.kind == mixr_transfer::PlaceKind::Drive)
+            .map(|p| Entry {
+                name: p.path.clone(),
+                folder: true,
+                ..Default::default()
+            })
+            .collect();
+    }
+    let items: &[(&str, u64)] = match path {
+        r"C:\Users\Studio\Desktop" => &[
+            ("工具", 0),
+            ("项目资料", 0),
+            ("重要文件", 0),
+            ("MIXR-0.6.1-windows-x64.exe", 29622),
+            ("MIXR.lnk", 1),
+            ("preliminary.zip", 983),
+            ("屏幕截图 2026-12-31 200651.png", 1843),
+            ("使用说明.pdf", 438),
+            ("新建 文本文档.txt", 1),
+        ],
+        r"C:\" => &[("Users", 0)],
+        r"C:\Users" => &[("Studio", 0), ("Public", 0)],
+        r"C:\Users\Studio" => &[
+            ("Desktop", 0),
+            ("Downloads", 0),
+            ("Documents", 0),
+            ("Pictures", 0),
+            ("Videos", 0),
+            ("Music", 0),
+        ],
+        r"D:\" => &[("备份", 0), ("共享", 0), ("项目", 0)],
+        r"E:\" => &[("工作资料", 0), ("归档", 0)],
+        r"C:\Users\Studio\Desktop\项目资料" | r"D:\共享" => &[
+            ("设计稿", 0),
+            ("会议纪要.docx", 177),
+            ("演示视频.mp4", 30720),
+        ],
+        _ => &[],
+    };
+    items
+        .iter()
+        .enumerate()
+        .map(|(i, &(name, kb))| Entry {
+            name: name.to_string(),
+            folder: kb == 0,
+            bytes: kb * 1024,
+            modified: 1_798_718_400 - i as u64 * 103_260,
+        })
+        .collect()
 }

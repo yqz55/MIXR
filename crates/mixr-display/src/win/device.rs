@@ -22,6 +22,15 @@ use windows_sys::{
 };
 
 pub(super) const ROOT: &str = r"SWD\MIXRDISPLAY\LEASE2";
+// One adapter/monitor per local pipe. The peer cannot choose a PnP ID.
+// Slot zero is reserved for the original exclusive projection protocol.
+pub(super) const ROOTS: [&str; 5] = [
+    ROOT,
+    r"SWD\MIXRDISPLAY\EXTEND1",
+    r"SWD\MIXRDISPLAY\EXTEND2",
+    r"SWD\MIXRDISPLAY\EXTEND3",
+    r"SWD\MIXRDISPLAY\EXTEND4",
+];
 const PARENT: &str = r"HTREE\ROOT\0";
 pub(super) const DISPLAY: GUID = GUID::from_u128(0x4d36e968_e325_11ce_bfc1_08002be10318);
 pub(super) const MONITOR: GUID = GUID::from_u128(0x4d36e96e_e325_11ce_bfc1_08002be10318);
@@ -374,17 +383,23 @@ pub(super) struct Temporary {
 fn pause() {
     thread::sleep(Duration::from_millis(150));
 }
-pub(super) fn attach(mut check: impl FnMut() -> Result<()>, stage: &mut u8) -> Result<Temporary> {
+pub(super) fn attach(
+    slot: usize,
+    mut check: impl FnMut() -> Result<()>,
+    stage: &mut u8,
+) -> Result<Temporary> {
     check()?;
-    ensure!(!present(ROOT)?, "已有临时设备");
+    let target = ROOTS.get(slot).context("无效的临时显示设备")?;
+    ensure!(!present(target)?, "已有临时设备");
     let mut swd = Swd {
         handle: null_mut(),
         arrival: Box::default(),
     };
     let ids = wide("usbmmidd\0");
+    let instance = wide(target.rsplit_once('\\').unwrap().1);
     let info = SW_DEVICE_CREATE_INFO {
         cbSize: size_of::<SW_DEVICE_CREATE_INFO>() as u32,
-        pszInstanceId: w!("LEASE2"),
+        pszInstanceId: instance.as_ptr(),
         pszzHardwareIds: ids.as_ptr(),
         CapabilityFlags: (SWDeviceCapabilitiesRemovable | SWDeviceCapabilitiesDriverRequired)
             as u32,

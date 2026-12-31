@@ -33,6 +33,9 @@ fn hidden_temp(name: &str) -> bool {
     let n = name.to_ascii_lowercase();
     n.starts_with(".mixr-") && n.ends_with(".part")
 }
+pub(super) fn valid_part(name: &str, remote: bool) -> bool {
+    valid_name(name) && (!remote || (!hidden_temp(name) && !name.contains('~')))
+}
 pub fn drive(path: &str) -> bool {
     let b = path.as_bytes();
     b.len() == 3 && b[0].is_ascii_alphabetic() && &b[1..] == b":\\"
@@ -95,10 +98,7 @@ pub fn check(raw: &str, remote: bool) -> Result<PathBuf> {
         let mut p = PathBuf::from(root);
         if raw.len() > 3 {
             for name in raw[3..].trim_end_matches('\\').split('\\') {
-                ensure!(
-                    valid_name(name) && (!remote || (!hidden_temp(name) && !name.contains('~'))),
-                    "文件名无效"
-                );
+                ensure!(valid_part(name, remote), "文件名无效");
                 p.push(name);
                 ensure!(!remote || !protected(&p), "禁止访问系统目录");
                 regular(&p, remote)?;

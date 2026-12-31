@@ -5,7 +5,11 @@ mod pages;
 mod win;
 mod worker;
 use anyhow::{Result, ensure};
-use std::path::{Path, PathBuf};
+use mixr_setup::{AudioSetup, EnrollmentPlan};
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 use win::*;
 use windows_sys::Win32::UI::{Controls::*, WindowsAndMessaging::*};
 use worker::{Job, Update, Worker};
@@ -32,6 +36,7 @@ enum Page {
     Destination,
     Folders,
     Options,
+    ConfirmEnrollment(EnrollmentPlan),
     Review,
     Remove,
     Maintain,
@@ -48,6 +53,10 @@ struct Options {
     access: bool,
     display: bool,
     english: bool,
+    // Only automatically safe or explicitly confirmed plans may enter the installer.
+    enrollment: Option<EnrollmentPlan>,
+    // Keep the verified package for installation and retries of the same choices.
+    info: Option<Arc<mixr_setup::Info>>,
 }
 struct Wizard {
     ui: Ui,
@@ -65,6 +74,7 @@ struct Wizard {
     worker: Option<Worker>,
     details: String,
     online: bool,
+    audio: AudioSetup,
 }
 impl Wizard {
     fn new(ui: Ui) -> Self {
@@ -136,6 +146,8 @@ impl Wizard {
             access: !blocked,
             display: display && platform.local_display && !revoked,
             english,
+            enrollment: None,
+            info: None,
         };
         let mut w = Self {
             ui,
@@ -153,6 +165,7 @@ impl Wizard {
             worker: None,
             details: String::new(),
             online: false,
+            audio: AudioSetup::default(),
         };
         w.show(page);
         w.ui.show();
@@ -162,6 +175,10 @@ impl Wizard {
     fn start(&mut self, job: Job) {
         if self.worker.is_some() {
             return;
+        }
+        if job == Job::Check {
+            self.options.enrollment = None;
+            self.options.info = None;
         }
         self.details.clear();
         log::phase(if job == Job::Check {
@@ -200,16 +217,25 @@ impl Wizard {
                 self.ui.send(REPORT, EM_SETSEL, usize::MAX, -1);
                 self.ui.send(REPORT, EM_LINESCROLL, 0, 500);
             }
-            Update::Complete(online) => {
+            Update::Checked(plan, info) => {
+                let plan = plan.unconfirmed();
                 self.worker = None;
-                self.online = online;
-                if job == Job::Check {
-                    log::phase("checked");
-                    self.show(Page::Review)
+                self.options.info = info;
+                log::phase("checked");
+                if plan.requires_confirmation() {
+                    self.show(Page::ConfirmEnrollment(plan));
                 } else {
-                    log::phase("installed");
-                    self.show(Page::Done(job))
+                    self.options.enrollment = Some(plan);
+                    self.show(Page::Review);
                 }
+            }
+            Update::Complete { online, audio } => {
+                self.worker = None;
+                self.options.info = None;
+                self.online = online;
+                self.audio = audio;
+                log::phase("installed");
+                self.show(Page::Done(job))
             }
             Update::Failure(s) => self.failed(job, s),
         }
@@ -232,7 +258,22 @@ impl Wizard {
                 self.save_options();
                 self.show(Page::Destination)
             }
-            Page::Review | Page::Failure(Job::Check | Job::Install) => self.show(Page::Options),
+            Page::Review => {
+                if let Some(plan) = self
+                    .options
+                    .enrollment
+                    .take()
+                    .map(EnrollmentPlan::unconfirmed)
+                    && plan.requires_confirmation()
+                {
+                    self.show(Page::ConfirmEnrollment(plan));
+                } else {
+                    self.show(Page::Options);
+                }
+            }
+            Page::ConfirmEnrollment(_) | Page::Failure(Job::Check | Job::Install) => {
+                self.show(Page::Options)
+            }
             Page::Failure(Job::Uninstall) => self.show(Page::Remove),
             Page::Confirm(_) | Page::Failure(_) => self.show(Page::Maintain),
             _ => {}
@@ -274,6 +315,12 @@ impl Wizard {
                 );
                 self.options.name = self.options.name.trim().into();
                 self.start(Job::Check)
+            }
+            Page::ConfirmEnrollment(plan) => {
+                if self.ui.checked(NEW_DEVICE) {
+                    self.options.enrollment = Some(plan.confirmed());
+                    self.show(Page::Review);
+                }
             }
             Page::Review => self.start(Job::Install),
             Page::Remove => self.start(Job::Uninstall),
@@ -321,6 +368,10 @@ impl Wizard {
         if !self.ui.enabled(id) || self.worker.is_some() {
             return false;
         }
+        if id == SECTION && code == CBN_SELCHANGE && self.page == Page::Review {
+            self.jump_to_section();
+            return false;
+        }
         if id == LANG && code == CBN_SELCHANGE && self.page == Page::Language {
             self.language = self.ui.send(LANG, CB_GETCURSEL, 0, 0) as usize;
             self.options.english = match self.language {
@@ -341,6 +392,9 @@ impl Wizard {
             return false;
         }
         match id {
+            NEW_DEVICE if matches!(self.page, Page::ConfirmEnrollment(_)) => {
+                self.ui.enable(NEXT, self.ui.checked(NEW_DEVICE));
+            }
             BACK => self.back(),
             NEXT => match self.next() {
                 Ok(close) => return close,

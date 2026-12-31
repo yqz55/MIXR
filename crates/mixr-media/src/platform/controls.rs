@@ -85,25 +85,28 @@ fn button(id: u8, down: bool) -> bool {
     let flag = [0, 2, 32, 8, 128, 128][id as usize];
     mouse(0, 0, id.saturating_sub(3) as i32, flag << (!down as u32))
 }
+fn absolute_axis(v: i16, start: i32, n: u32, origin: i64, size: i64) -> Option<i32> {
+    let offset = start as i64 - origin;
+    if v < 0 || n < 2 || size < 2 || offset < 0 || offset + n as i64 > size {
+        return None;
+    }
+    let pixel = offset + (v as i64 * (n as i64 - 1) + 16383) / 32767;
+    // SendInput splits the virtual desktop into 65536 units. Aim at the
+    // pixel's center so the first column cannot round into the adjacent tab.
+    let normalized = ((2 * pixel + 1) * 32768 + (size - 1) / 2) / size;
+    Some(normalized.min(65535) as i32)
+}
 fn absolute(x: i16, y: i16, area: Area) {
     let metric = |ix| unsafe { GetSystemMetrics(ix) as i64 };
-    let map = |v: i16, start: i32, n: u32, origin: i64, size: i64| -> Option<i32> {
-        let offset = start as i64 - origin;
-        if n < 2 || size < 2 || offset < 0 || offset + n as i64 > size {
-            return None;
-        }
-        let p = offset + v as i64 * (n as i64 - 1) / 32767;
-        Some((p * 65535 / (size - 1)) as i32)
-    };
     if let (Some(x), Some(y)) = (
-        map(
+        absolute_axis(
             x,
             area.x,
             area.width,
             metric(SM_XVIRTUALSCREEN),
             metric(SM_CXVIRTUALSCREEN),
         ),
-        map(
+        absolute_axis(
             y,
             area.y,
             area.height,
@@ -114,6 +117,10 @@ fn absolute(x: i16, y: i16, area: Area) {
         mouse(x, y, 0, 0xc001);
     }
 }
+
+const PAD_STATE_BYTES: usize = 12;
+const PAD_UNAVAILABLE: i32 = -1;
+const STOP_MOTORS: i32 = 0x10000;
 
 #[derive(Default)]
 pub struct InputReceiver {
@@ -127,6 +134,11 @@ impl InputReceiver {
         Self::default()
     }
     pub fn release(&mut self) {
+        self.release_keyboard();
+        self.release_gamepad();
+    }
+    /// Release only this session's keys and mouse buttons.
+    pub fn release_keyboard(&mut self) {
         if (!self.held.is_empty() || !self.buttons.is_empty()) && desktop_active() {
             for (&vk, &extended) in &self.held {
                 key(vk, extended, false);
@@ -137,11 +149,28 @@ impl InputReceiver {
         }
         self.held.clear();
         self.buttons.clear();
+    }
+    pub fn release_gamepad(&mut self) {
+        // Dropping Pad cancels its notification and unplugs its ViGEm target.
         self.gamepad = None;
         self.retry = None;
     }
+    /// The caller supplies the permission for this frame's input device.
     pub fn apply(&mut self, frame: &Frame, area: Area, allowed: bool) -> io::Result<Option<Frame>> {
-        if !allowed || frame.op == Op::ReleaseInput || !desktop_active() {
+        // An unplug has no payload. A neutral but connected controller still
+        // sends a full state with all axes and buttons at zero.
+        if frame.op == Op::Gamepad && (!allowed || frame.data.is_empty()) {
+            self.release_gamepad();
+            return Ok(None);
+        }
+        // During a mode switch or unplug, dropping only the motion event
+        // would leave a click on the previously focused monitor.
+        let no_target = frame.op == Op::Input && (area.width < 2 || area.height < 2);
+        if (!allowed && frame.op != Op::ReleaseInput) || no_target {
+            self.release_keyboard();
+            return Ok(None);
+        }
+        if frame.op == Op::ReleaseInput || !desktop_active() {
             self.release();
             return Ok(None);
         }
@@ -175,7 +204,7 @@ impl InputReceiver {
                     }
                 }
             },
-            Op::Gamepad if frame.data.len() == 12 => {
+            Op::Gamepad if frame.data.len() == PAD_STATE_BYTES => {
                 if self.gamepad.is_none() {
                     if self
                         .retry
@@ -194,7 +223,7 @@ impl InputReceiver {
                     self.gamepad = None;
                 }
                 return Ok(feedback
-                    .unwrap_or(Some(-1))
+                    .unwrap_or(Some(PAD_UNAVAILABLE))
                     .map(|v| Frame::control(Op::Feedback, v, 0)));
             }
             Op::Command if frame.a == 7 => {
@@ -245,14 +274,14 @@ impl Pad {
         {
             request.as_mut().request();
             return Ok(Some(
-                0x10000 | ((value.large_motor as i32) << 8) | value.small_motor as i32,
+                STOP_MOTORS | ((value.large_motor as i32) << 8) | value.small_motor as i32,
             ));
         }
         Ok(None)
     }
 }
 
-/// The controller is sampled only for the foreground, authorized game tab.
+/// The session enables polling independently of keyboard and mouse permissions.
 #[derive(Default)]
 pub struct Controller {
     last: Option<(u32, Instant)>,
@@ -267,11 +296,8 @@ impl Controller {
         if !enabled
             || optional::xinput().is_none_or(|pad| unsafe { (pad.read)(0, &mut state) } != 0)
         {
-            self.feedback(0x10000);
-            return self
-                .last
-                .take()
-                .map(|_| Frame::new(Op::Gamepad, 0, 0, vec![0; 12]));
+            self.feedback(STOP_MOTORS);
+            return self.last.take().map(|_| Frame::control(Op::Gamepad, 0, 0));
         }
         if self.last.is_some_and(|(seq, t)| {
             seq == state.dwPacketNumber && t.elapsed() < Duration::from_millis(40)
@@ -288,9 +314,14 @@ impl Controller {
         Some(Frame::new(Op::Gamepad, 0, 0, bytes))
     }
     pub fn feedback(&mut self, value: i32) {
-        if !(0x10000..=0x1ffff).contains(&value)
-            || (value == 0x10000 && !self.vibrating)
-            || (value != 0x10000 && self.last.is_none())
+        let value = if value == PAD_UNAVAILABLE {
+            STOP_MOTORS
+        } else {
+            value
+        };
+        if !(STOP_MOTORS..=0x1ffff).contains(&value)
+            || (value == STOP_MOTORS && !self.vibrating)
+            || (value != STOP_MOTORS && self.last.is_none())
         {
             return;
         }
@@ -300,11 +331,63 @@ impl Controller {
         };
         self.vibrating = optional::xinput()
             .is_some_and(|pad| unsafe { (pad.write)(0, &motors) } == 0)
-            && value != 0x10000;
+            && value != STOP_MOTORS;
     }
 }
 impl Drop for Controller {
     fn drop(&mut self) {
-        self.feedback(0x10000);
+        self.feedback(STOP_MOTORS);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn adjacent_display_edges_map_inside_their_own_monitor() {
+        // Two identical displays and a mixed layout with a negative origin.
+        for (origin, widths) in [(0, [1920, 1920, 1920]), (-2560, [2560, 1920, 3840])] {
+            let size = widths.iter().map(|&w| i64::from(w)).sum::<i64>();
+            let mut start = origin;
+            for width in widths {
+                for (v, expected) in [(0, start), (32767, start + width as i32 - 1)] {
+                    let pos = absolute_axis(v, start, width, origin.into(), size).unwrap();
+                    let pixel = i64::from(pos) * size / 65536 + i64::from(origin);
+                    assert_eq!(pixel, i64::from(expected));
+                }
+                start += width as i32;
+            }
+        }
+        assert_eq!(absolute_axis(0, -1920, 1920, 0, 1920), None);
+        assert_eq!(absolute_axis(0, 1920, 1920, 0, 1920), None);
+        assert_eq!(absolute_axis(0, 0, 0, 0, 1920), None);
+    }
+
+    #[test]
+    fn denying_keyboard_preserves_controller_retry() {
+        let mut input = InputReceiver::new();
+        input.retry = Some(Instant::now());
+        input
+            .apply(&Frame::control(Op::Input, 0, 0), Area::default(), false)
+            .unwrap();
+        assert!(input.retry.is_some());
+        input.release();
+        assert!(input.retry.is_none());
+    }
+
+    #[test]
+    fn disabling_controller_sends_one_unplug_and_clears_retry() {
+        let mut controller = Controller::new();
+        controller.last = Some((1, Instant::now()));
+        let unplug = controller.poll(false).unwrap();
+        assert_eq!(unplug.op, Op::Gamepad);
+        assert!(unplug.data.is_empty());
+        assert!(controller.poll(false).is_none());
+
+        let mut input = InputReceiver::new();
+        input.retry = Some(Instant::now());
+        input.apply(&unplug, Area::default(), true).unwrap();
+        assert!(input.retry.is_none());
     }
 }

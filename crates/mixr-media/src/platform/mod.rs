@@ -1,5 +1,8 @@
 mod sound;
-pub use sound::{AudioCapture, AudioPlayer};
+pub use sound::{
+    AudioCapture, AudioInstallGuard, AudioPlayer, AudioRouting, ensure_cable_endpoints,
+    localize_virtual_audio, output_volume, reset_virtual_audio_names,
+};
 mod controls;
 pub use controls::{Controller, InputReceiver, desktop_active};
 
@@ -30,10 +33,13 @@ impl Drop for Apartment {
 
 mod codec;
 mod optional;
-mod pixels;
+mod presenter;
 pub use codec::{Decoder, Picture};
+pub use presenter::{Presentation, Presenter};
 mod capture;
 pub use capture::{Capture, Monitor, VideoConfig, monitors};
+mod cursor;
+pub use cursor::{CURSOR_COUNT, CursorBitmap, cursor_bitmap, stock_cursor};
 mod dxgi;
 mod hdr;
-mod software;
+mod wgc;

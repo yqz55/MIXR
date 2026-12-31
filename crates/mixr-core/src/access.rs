@@ -6,46 +6,58 @@ use std::{
     io::{Read, Write},
     time::{Duration, Instant},
 };
-pub fn valid_app(s: &str) -> bool {
-    !s.trim().is_empty() && s.encode_utf16().count() <= 128 && !s.chars().any(char::is_control)
+pub const BITRATE_KBPS: std::ops::RangeInclusive<i32> = 500..=500_000;
+
+pub mod rights {
+    pub const KEYBOARD: i32 = 1; // Includes mouse input.
+    pub const CLIPBOARD: i32 = 2;
+    pub const AUDIO: i32 = 4;
+    pub const GAMEPAD: i32 = 8;
+    pub const DISPLAY: i32 = 16;
+    pub const ALL: i32 = KEYBOARD | CLIPBOARD | AUDIO | GAMEPAD | DISPLAY;
 }
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 #[repr(i32)]
 pub enum Kind {
+    // Wire value 1 is retired. Never reinterpret a v1 desktop ticket.
     #[default]
-    Desktop = 1,
     Playback = 2,
     Files = 3,
 }
 impl Kind {
     pub fn action(self) -> &'static str {
         match self {
-            Self::Desktop => "mixr-desktop",
             Self::Files => "mixr-files",
-            Self::Playback => "mixr-playback",
+            Self::Playback => "mixr-stream-v2",
         }
     }
     pub fn from_action(a: &str) -> Option<Self> {
-        [Self::Desktop, Self::Files, Self::Playback]
+        [Self::Files, Self::Playback]
             .into_iter()
             .find(|k| k.action() == a)
     }
 }
 #[derive(Serialize, Deserialize, Default, Clone)]
-#[serde(default, rename_all = "PascalCase")]
+#[serde(deny_unknown_fields, rename_all = "PascalCase")]
 pub struct Open {
     pub version: i32,
+    /// Capabilities requested from the host, before applying client switches.
     pub rights: i32,
+    pub enabled: i32,
     pub token: String,
+    /// An independent display grant, in addition to the one-use session ticket.
+    /// Omit the field entirely on ordinary v2 sessions for older hosts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extension: Option<String>,
     pub kind: i32,
-    #[serde(deserialize_with = "nullable")]
-    pub application: String,
+    /// v2 retains these fields for older peers. New requests use 0 × 0
+    /// to encode the selected display at its current size.
     pub width: i32,
     pub height: i32,
     pub fps: i32,
     pub kbps: i32,
+    pub adaptive_bitrate: bool,
     pub channels: i32,
-    pub quality: i32,
     pub hdr: bool,
     pub full: bool,
     pub remote_pointer: bool,
@@ -54,26 +66,14 @@ impl Open {
     pub fn new(kind: Kind, token: String, d: &Device) -> Result<Self> {
         let mut o = Self {
             kind: kind as i32,
-            version: 1,
+            version: 2,
             token,
             ..Default::default()
         };
-        if kind != Kind::Files {
-            o.channels = 2;
-            o.rights = 7;
-            o.remote_pointer = d.remote_pointer;
-            o.quality = d.quality()
-        }
         if kind == Kind::Playback {
-            let (w, h) = d
-                .resolution
-                .split_once('x')
-                .ok_or_else(|| anyhow::anyhow!("分辨率无效"))?;
-            o.width = w.parse()?;
-            o.height = h.parse()?;
-            o.rights = 5;
-            o.application = d.app.clone();
-            o.quality = 0;
+            o.rights = rights::ALL;
+            o.enabled = d.enabled();
+            o.remote_pointer = d.remote_pointer;
             o.fps = d.fps;
             o.kbps = d.bitrate;
             o.channels = match d.audio.as_str() {
@@ -88,39 +88,47 @@ impl Open {
         Ok(o)
     }
     pub fn check(&self) -> Result<Kind> {
+        ensure!(self.version == 2 && self.token.len() == 44, "会话参数无效");
         ensure!(
-            self.version == 1 && self.token.len() == 44 && (0..=7).contains(&self.rights),
-            "会话参数无效"
+            self.rights & !rights::ALL == 0 && self.enabled & !self.rights == 0,
+            "会话权限无效"
         );
-        ensure!(
-            self.kind == 2 || self.application.is_empty(),
-            "当前会话不能启动应用"
-        );
-        if self.kind == 3 {
-            ensure!(self.rights == 0, "文件通道不能请求输入权限");
+        if self.kind == Kind::Files as i32 {
+            ensure!(
+                self.rights == 0
+                    && self.extension.is_none()
+                    && self.width == 0
+                    && self.height == 0
+                    && self.fps == 0
+                    && self.kbps == 0
+                    && !self.adaptive_bitrate
+                    && self.channels == 0
+                    && !self.hdr
+                    && !self.full
+                    && !self.remote_pointer,
+                "文件通道不能请求串流功能"
+            );
             return Ok(Kind::Files);
         }
         ensure!(matches!(self.channels, 2 | 6 | 8), "声道无效");
-        if self.kind == 1 {
-            ensure!(!self.hdr && valid_quality(self.quality), "远控画质无效");
-            return Ok(Kind::Desktop);
+        if let Some(token) = &self.extension {
+            ensure!(
+                token.len() == 44 && self.rights & rights::DISPLAY != 0,
+                "扩展显示器授权无效"
+            );
         }
         ensure!(
-            self.kind == 2
-                && self.rights & 2 == 0
-                && valid_app(&self.application)
-                && (160..=16384).contains(&self.width)
-                && (120..=16384).contains(&self.height)
-                && self.width * self.height <= 8192 * 4320
+            self.kind == Kind::Playback as i32
+                && ((self.width == 0 && self.height == 0)
+                    || ((160..=16384).contains(&self.width)
+                        && (120..=16384).contains(&self.height)
+                        && self.width * self.height <= 8192 * 4320))
                 && (1..=240).contains(&self.fps)
-                && (500..=500000).contains(&self.kbps),
+                && BITRATE_KBPS.contains(&self.kbps),
             "串流参数无效"
         );
         Ok(Kind::Playback)
     }
-}
-pub fn valid_quality(q: i32) -> bool {
-    matches!(q & 127, 1..=4) && matches!(q >> 8, 30 | 60 | 90 | 120)
 }
 pub struct Ticket {
     peer: Peer,
@@ -256,12 +264,12 @@ mod tests {
         for b in [p(2, 'B'), p(3, 'A')] {
             assert!(g.consume(&t, &b, Kind::Files, now).is_err())
         }
-        assert!(g.consume(&t, &a, Kind::Desktop, now).is_err());
+        assert!(g.consume(&t, &a, Kind::Playback, now).is_err());
         g.consume(&t, &a, Kind::Files, now).unwrap();
         assert!(g.consume(&t, &a, Kind::Files, now).is_err());
-        let t = g.issue(&a, Kind::Desktop, now).unwrap();
+        let t = g.issue(&a, Kind::Playback, now).unwrap();
         assert!(
-            g.consume(&t, &a, Kind::Desktop, now + Duration::from_secs(60))
+            g.consume(&t, &a, Kind::Playback, now + Duration::from_secs(60))
                 .is_err()
         );
     }
@@ -310,10 +318,103 @@ mod tests {
         assert!(Control::read(&mut b.as_slice()).is_err());
         assert!(Control::read(&mut &[0, 1, 0, 1][..]).is_err());
         let mut o = Open::new(Kind::Files, token().unwrap(), &Device::default()).unwrap();
+        assert_eq!((o.rights, o.enabled), (0, 0));
         o.rights = 1;
         assert!(o.check().is_err());
         o.rights = 0;
-        o.application = "Desktop".into();
+        o.enabled = rights::AUDIO;
+        assert!(o.check().is_err());
+        o.enabled = 0;
+        o.fps = 60;
         assert!(o.check().is_err())
+    }
+    #[test]
+    fn display_grants_are_optional_and_only_valid_for_authorized_video() -> Result<()> {
+        let mut open = Open::new(Kind::Playback, token()?, &Device::default())?;
+        let ordinary = serde_json::to_value(&open)?;
+        assert!(ordinary.get("Extension").is_none());
+        assert!(
+            serde_json::from_value::<Open>(ordinary)?
+                .extension
+                .is_none()
+        );
+        open.extension = Some("bad".into());
+        assert!(open.check().is_err());
+        open.extension = Some(token()?);
+        assert_eq!(open.check()?, Kind::Playback);
+        open.rights &= !rights::DISPLAY;
+        open.enabled &= open.rights;
+        assert!(open.check().is_err());
+        let mut file = Open::new(Kind::Files, token()?, &Device::default())?;
+        file.extension = Some(token()?);
+        assert!(file.check().is_err());
+        Ok(())
+    }
+    #[test]
+    fn stream_settings_and_switches_survive_profile_upgrade() -> Result<()> {
+        let mut d: Device = serde_json::from_str(
+            r#"{"Resolution":"2560x1440","Fps":120,"Bitrate":35000,"Hdr":true,"Yuv444":true,
+                "Audio":"7.1-surround","RemotePointer":true,"RemoteFps":30,"App":"Old"}"#,
+        )?;
+        let open = Open::new(Kind::default(), token()?, &d)?;
+        assert_eq!(open.check()?, Kind::Playback);
+        assert_eq!((open.version, open.rights, open.enabled), (2, 31, 31));
+        assert_eq!((open.width, open.height), (0, 0));
+        assert_eq!((open.fps, open.kbps, open.channels), (120, 35000, 8));
+        assert!(open.hdr && open.full && open.remote_pointer);
+        assert_eq!(d.audio, "7.1");
+        d.audio_enabled = false;
+        d.keyboard_enabled = false;
+        let saved = serde_json::to_value(&d)?;
+        assert!(saved.get("Resolution").is_none());
+        assert!(saved.get("App").is_none() && saved.get("RemoteFps").is_none());
+        let mut d: Device = serde_json::from_value(saved)?;
+        let open = Open::new(Kind::Playback, token()?, &d)?;
+        assert_eq!(open.rights, rights::ALL);
+        assert_eq!(
+            open.enabled,
+            rights::DISPLAY | rights::CLIPBOARD | rights::GAMEPAD
+        );
+        d.gamepad_enabled = false;
+        d.clipboard_enabled = false;
+        assert_eq!(d.enabled(), rights::DISPLAY);
+        Ok(())
+    }
+    #[test]
+    fn native_resolution_must_use_zero_for_both_dimensions() -> Result<()> {
+        let d = Device::default();
+        let mut open = Open::new(Kind::Playback, token()?, &d)?;
+        assert_eq!((open.width, open.height), (0, 0));
+        open.width = 1920;
+        assert!(open.check().is_err());
+        open.width = 0;
+        open.height = 1080;
+        assert!(open.check().is_err());
+        // Older v2 clients can still present a valid, now ignored, size.
+        open.width = 1920;
+        assert_eq!(open.check()?, Kind::Playback);
+        Ok(())
+    }
+    #[test]
+    fn session_open_rejects_retired_kinds_and_ungranted_switches() -> Result<()> {
+        assert_eq!(Kind::from_action("mixr-stream-v2"), Some(Kind::Playback));
+        assert_eq!(Kind::from_action("mixr-files"), Some(Kind::Files));
+        let mut o = Open::new(Kind::Playback, token()?, &Device::default())?;
+        let mut wire = serde_json::to_value(&o)?;
+        wire["Application"] = serde_json::json!("Old");
+        assert!(serde_json::from_value::<Open>(wire).is_err());
+        o.version = 1;
+        assert!(o.check().is_err());
+        o.version = 2;
+        o.kind = 1;
+        assert!(o.check().is_err());
+        o.kind = Kind::Playback as i32;
+        o.rights = 32;
+        o.enabled = 0;
+        assert!(o.check().is_err());
+        o.rights = rights::KEYBOARD;
+        o.enabled = rights::GAMEPAD;
+        assert!(o.check().is_err());
+        Ok(())
     }
 }

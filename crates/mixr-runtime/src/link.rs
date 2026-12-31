@@ -1,3 +1,4 @@
+mod outbox;
 use crate::identity::Identity;
 use anyhow::{Context, Result, bail, ensure};
 use mixr_core::{Control, Peer, same_subnet};
@@ -46,6 +47,7 @@ pub fn owned(local: &str, peer: &str) -> bool {
 pub struct Link {
     socket: TcpStream,
     tls: Connection,
+    outbox: Option<outbox::Outbox>,
     buffer: Vec<u8>,
     start: Instant,
     last_read: Instant,
@@ -91,6 +93,7 @@ impl Link {
         Ok(Self {
             socket,
             tls,
+            outbox: None,
             buffer: vec![],
             start: now,
             last_read: now,
@@ -104,6 +107,13 @@ impl Link {
         let mut b = vec![];
         c.write(&mut b)?;
         self.write(&b)
+    }
+    pub fn display_timeout(&self) -> Result<()> {
+        // On-demand driver activation can take longer than the normal
+        // control timeout. The 30s total handshake deadline still applies.
+        self.socket
+            .set_read_timeout(Some(Duration::from_secs(25)))?;
+        Ok(())
     }
     pub fn receive_control(&mut self) -> Result<Control> {
         let mut header = [0; 4];
@@ -140,7 +150,40 @@ impl Link {
         }
         Ok(())
     }
+    /// Switch only admitted video sessions. Handshakes, control RPCs and
+    /// file transfers retain their original blocking write semantics.
+    pub fn begin_stream(&mut self) -> Result<()> {
+        ensure!(
+            self.outbox.is_none() && !self.tls.is_handshaking(),
+            "串流状态无效"
+        );
+        self.socket.set_nonblocking(true)?;
+        self.outbox = Some(outbox::Outbox::default());
+        Ok(())
+    }
+    pub fn allow_bulk(&self) -> bool {
+        self.outbox
+            .as_ref()
+            .is_none_or(|out| out.empty() && !self.tls.wants_write())
+    }
+    pub fn send_owned(&mut self, frame: Frame) -> Result<()> {
+        if let Some(out) = &mut self.outbox {
+            let idle = out.empty() && !self.tls.wants_write();
+            out.push(frame)?;
+            if idle {
+                out.flush(&mut self.tls, &mut self.socket)?;
+            }
+            return Ok(());
+        }
+        self.write_frame(&frame)
+    }
     pub fn send(&mut self, f: &Frame) -> Result<()> {
+        if self.outbox.is_some() {
+            return self.send_owned(f.clone());
+        }
+        self.write_frame(f)
+    }
+    fn write_frame(&mut self, f: &Frame) -> Result<()> {
         let mut b = Vec::with_capacity(f.data.len() + 16);
         f.write(&mut b)?;
         self.write(&b)
@@ -179,9 +222,13 @@ impl Link {
                     }
                 }
                 Err(e) if e.kind() == ErrorKind::WouldBlock => {
-                    self.socket.set_nonblocking(true)?;
+                    if self.outbox.is_none() {
+                        self.socket.set_nonblocking(true)?;
+                    }
                     let r = self.tls.read_tls(&mut self.socket);
-                    self.socket.set_nonblocking(false)?;
+                    if self.outbox.is_none() {
+                        self.socket.set_nonblocking(false)?;
+                    }
                     match r {
                         Ok(0) => bail!("连接中断"),
                         Ok(_) => {
@@ -197,6 +244,9 @@ impl Link {
         Ok(None)
     }
     pub fn poll(&mut self) -> Result<Option<Frame>> {
+        if let Some(out) = &mut self.outbox {
+            out.flush(&mut self.tls, &mut self.socket)?;
+        }
         ensure!(
             self.last_read.elapsed() < Duration::from_secs(15),
             "会话超时"
@@ -224,6 +274,20 @@ impl Link {
 }
 impl Drop for Link {
     fn drop(&mut self) {
+        if let Some(out) = &mut self.outbox {
+            // Give final release/lock commands a short drain window. Never
+            // strand the session's cleanup thread behind a stalled peer.
+            let deadline = Instant::now() + Duration::from_millis(60);
+            while !out.empty() || self.tls.wants_write() {
+                if Instant::now() >= deadline || out.flush(&mut self.tls, &mut self.socket).is_err()
+                {
+                    return;
+                }
+                if !out.empty() || self.tls.wants_write() {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            }
+        }
         self.tls.send_close_notify();
         let _ = self.tls.write_tls(&mut self.socket);
     }
@@ -262,7 +326,7 @@ mod tests {
             drop(c);
             let mut c = Link::connect(l.accept()?.0, &pa, &b, true)?;
             let m = c.receive_control()?;
-            assert_eq!(m.action, "mixr-session-v1");
+            assert_eq!(m.action, "mixr-session-v2");
             let open: Open = serde_json::from_str(m.data.as_deref().unwrap())?;
             let kind = open.check()?;
             assert_eq!(kind, Kind::Files);
@@ -296,7 +360,7 @@ mod tests {
         let open = Open::new(Kind::Files, token, &Device::default())?;
         let mut c = Link::connect(TcpStream::connect(addr)?, &pb, &a, false)?;
         c.send_control(&Control::new(
-            "mixr-session-v1",
+            "mixr-session-v2",
             Some(serde_json::to_string(&open)?),
         ))?;
         let mut files = Client::default();

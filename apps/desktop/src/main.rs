@@ -1,6 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 use eframe::egui::{self, *};
-use mixr_core::{Device, Kind, Peer, Profile, Route, Status};
+use mixr_core::{Device, Kind, Peer, Profile, Route, Status, rights};
 use mixr_runtime::{Command, Entry, Event as SessionEvent, Runtime, Session, Snapshot};
 use std::{
     path::PathBuf,
@@ -19,15 +19,25 @@ use ui::*;
 use workbench::Page;
 
 fn viewport(title: &str, size: [f32; 2], min: [f32; 2]) -> ViewportBuilder {
+    use std::sync::{Arc, LazyLock};
+    static ICON: LazyLock<Arc<IconData>> = LazyLock::new(|| Arc::new(icon_image()));
     ViewportBuilder::default()
         .with_title(title)
         .with_inner_size(size)
         .with_min_inner_size(min)
         .with_decorations(false)
-        .with_icon(icon_image())
+        .with_icon(ICON.clone())
         .with_resizable(true)
 }
 fn main() -> std::process::ExitCode {
+    // This mode only waits for the workbench's pipe to close. Never create
+    // a window, claim the tray, open capture or start the network runtime.
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--audio-watch")) {
+        return match mixr_media::AudioRouting::watch() {
+            Ok(()) => std::process::ExitCode::SUCCESS,
+            Err(_) => std::process::ExitCode::FAILURE,
+        };
+    }
     match run() {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(error) => {
@@ -55,6 +65,7 @@ fn run() -> anyhow::Result<()> {
             None => return Ok(()),
         }
     };
+    let _audio = (!demo).then(mixr_media::AudioRouting::start);
     let page = if demo {
         arg("--page").unwrap_or_default()
     } else {
@@ -70,8 +81,32 @@ fn run() -> anyhow::Result<()> {
     } else {
         [1120., 720.]
     };
+    let root = if preview::is_session(&page) {
+        let width = if page == "displays-compact" {
+            430.
+        } else {
+            1120.
+        };
+        viewport(
+            video::SESSION_TITLE,
+            [
+                width,
+                width * 9. / 16.
+                    + if page.starts_with("fullscreen") {
+                        0.
+                    } else {
+                        video::TITLE_HEIGHT
+                    },
+            ],
+            video::SESSION_MIN,
+        )
+    } else if matches!(page.as_str(), "files" | "conflict") {
+        files::viewport("MIXR")
+    } else {
+        viewport("MIXR", size, [800., 540.])
+    };
     startup::run(
-        viewport("MIXR", size, [800., 540.]),
+        root,
         args.iter().any(|a| a == "--software"),
         Box::new(move |cc| {
             fonts(&cc.egui_ctx);
@@ -84,7 +119,7 @@ fn run() -> anyhow::Result<()> {
             let tray = if demo {
                 None
             } else {
-                match tray::Tray::new(cc.egui_ctx.clone()) {
+                match tray::Tray::new(cc) {
                     Ok(tray) => Some(tray),
                     Err(error) => {
                         store.notice = format!("无法创建托盘图标，已保留主窗口。{error}");
@@ -106,6 +141,24 @@ fn run() -> anyhow::Result<()> {
         }),
     )
 }
+// Never relabel a shared cable just because the adapter happens to exist.
+// An old installer without an explicit ownership record counts as shared.
+fn update_audio_names(english: bool) {
+    let managed = || -> anyhow::Result<bool> {
+        let dir = mixr_runtime::vault::system()?;
+        let record = dir.join("registration.json");
+        mixr_display::require_protected(&dir)?;
+        mixr_display::require_protected(&record)?;
+        let data: serde_json::Value = serde_json::from_slice(&std::fs::read(record)?)?;
+        Ok(data["audioManaged"] == true
+            && data["rustVersion"].is_string()
+            && data["owner"] == mixr_display::user_sid()?)
+    };
+    if managed().unwrap_or(false) {
+        let _ = mixr_media::localize_virtual_audio(english);
+    }
+}
+
 struct Store {
     runtime: Option<Runtime>,
     snapshot: Snapshot,
@@ -129,6 +182,9 @@ impl Store {
             }
         };
         let snapshot = runtime.as_ref().map(Runtime::snapshot).unwrap_or_default();
+        if runtime.is_some() {
+            update_audio_names(snapshot.profile.english);
+        }
         Self {
             runtime,
             snapshot,
@@ -156,6 +212,9 @@ impl Store {
         if let Err(error) = result {
             self.notice = error.to_string();
             return false;
+        }
+        if self.runtime.is_some() && self.snapshot.profile.english != profile.english {
+            update_audio_names(profile.english);
         }
         self.snapshot.profile = profile;
         true
@@ -223,7 +282,7 @@ impl Workbench {
                 self.files.push(files::Window::open(store, device));
             }
         } else {
-            self.video.open(store, device, kind);
+            self.video.open(store, device);
         }
     }
 }
@@ -241,26 +300,32 @@ struct App {
 impl eframe::App for App {
     fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
         self.store.poll();
-        if let Some(tray) = &self.tray {
+        let children_open = self.work.video.is_open() || !self.work.files.is_empty();
+        if let Some(tray) = &mut self.tray {
+            if !children_open {
+                tray.stop_child_timer();
+            }
             if self.start_hidden && self.frames == 0 {
-                ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+                tray.hide_root(ctx, children_open);
                 self.start_hidden = false;
             }
             if ctx.input(|i| i.viewport().close_requested()) && !self.exiting {
                 ctx.send_viewport_cmd(ViewportCommand::CancelClose);
                 if self.store.snapshot.visitors.is_empty() {
-                    ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+                    tray.hide_root(ctx, children_open);
                 } else {
                     ctx.send_viewport_cmd(ViewportCommand::Minimized(true));
                 }
             }
             while let Some(action) = tray.poll() {
+                tray.stop_child_timer();
                 match action {
                     tray::Action::Exit => {
                         self.work.video = Default::default();
                         self.work.files.clear();
                         self.exiting = true;
-                        ctx.send_viewport_cmd(ViewportCommand::Close);
+                        tray.close_root(ctx);
+                        break;
                     }
                     other => {
                         ctx.send_viewport_cmd(ViewportCommand::Visible(true));
@@ -304,7 +369,8 @@ impl eframe::App for App {
         }
         let profile = &self.store.snapshot.profile;
         let t = Theme::new(&self.art, profile.dark_mode, profile.english);
-        if self.frames == 0 || ctx.style().visuals.dark_mode != t.dark {
+        let theme_changed = self.frames == 0 || ctx.style().visuals.dark_mode != t.dark;
+        if theme_changed {
             let mut visuals = if t.dark {
                 Visuals::dark()
             } else {
@@ -330,17 +396,19 @@ impl eframe::App for App {
             visuals.hyperlink_color = t.primary;
             ctx.set_visuals(visuals);
         }
-        ctx.request_repaint_after(Duration::from_millis(
-            if self.work.video.is_open() || !self.work.files.is_empty() {
-                16
-            } else {
-                250
-            },
-        ));
-        let demo_session = matches!(
-            self.page.as_str(),
-            "session" | "screen" | "offline" | "fullscreen"
-        );
+        // Match the native frame to MIXR and leave the shadow entirely to Windows.
+        let sync_frame = |ctx: &Context| {
+            if theme_changed || ctx.cumulative_pass_nr() == 0 {
+                ctx.send_viewport_cmd(ViewportCommand::SetTheme(if t.dark {
+                    egui::SystemTheme::Dark
+                } else {
+                    egui::SystemTheme::Light
+                }));
+            }
+        };
+        sync_frame(ctx);
+        ctx.request_repaint_after(Duration::from_millis(if children_open { 16 } else { 250 }));
+        let demo_session = preview::is_session(&self.page);
         let demo_files = matches!(self.page.as_str(), "files" | "conflict");
         if demo_session {
             self.work.video.show(ctx, t, &mut self.store);
@@ -348,31 +416,22 @@ impl eframe::App for App {
             self.work.files[0].show(ctx, t, &mut self.store);
         } else {
             self.work.show(ctx, t, &mut self.store);
-            if self.work.video.is_open() {
-                let id = ViewportId::from_hash_of("MIXR-video");
-                let mut open_files = None;
-                ctx.show_viewport_immediate(
-                    id,
-                    viewport("MIXR · 远程会话", [1120., 720.], [780., 480.]),
-                    |c, _| {
-                        open_files = self.work.video.show(c, t, &mut self.store);
-                    },
-                );
-                if let Some(d) = open_files {
-                    self.work.open(&mut self.store, d, Kind::Files);
-                }
+            if let Some(d) =
+                self.work
+                    .video
+                    .show_windows(ctx, t, &mut self.store, false, sync_frame)
+            {
+                self.work.open(&mut self.store, d, Kind::Files);
             }
             self.work.files.retain_mut(|win| {
                 let id = ViewportId::from_hash_of(("MIXR-files", &win.device.address));
                 let mut open = true;
                 ctx.show_viewport_immediate(
                     id,
-                    viewport(
-                        &format!("MIXR · {}", win.device.name),
-                        [1120., 720.],
-                        [840., 540.],
-                    ),
+                    files::viewport(&format!("MIXR · {}", win.device.name))
+                        .with_inner_size(win.initial_size()),
                     |c, _| {
+                        sync_frame(c);
                         open = win.show(c, t, &mut self.store);
                     },
                 );

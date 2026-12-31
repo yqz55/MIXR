@@ -1,6 +1,9 @@
 //! Build a single-process Windows installer. Only the hashes and expiry are
 //! compiled into the wizard. The payload and grant never enter Cargo's cache.
+#[path = "../../../build-support/cable.rs"]
+mod cable;
 mod notices;
+mod version;
 use anyhow::{Context, Result, bail, ensure};
 use sha2::{Digest, Sha256};
 use std::{
@@ -13,7 +16,6 @@ use std::{
 use zeroize::Zeroizing;
 use zip::{CompressionMethod, ZipArchive, ZipWriter, write::SimpleFileOptions};
 type Manifest = BTreeMap<String, String>;
-const VERSION: &str = env!("CARGO_PKG_VERSION");
 const DRIVER_FILES: [(&str, &str); 5] = [
     (
         "License.txt",
@@ -203,6 +205,14 @@ fn assemble(stub: &Path, data: &[u8], dest: &Path, grant: Option<&Path>) -> Resu
 fn package(root: &Path, release: bool, ticket: Option<PathBuf>) -> Result<()> {
     let dist = root.join("dist");
     fs::create_dir_all(&dist)?;
+    // Hold the lock until publication so concurrent packages cannot build
+    // the desktop and installer from two different workspace versions.
+    let lock = File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(dist.join(".package.lock"))?;
+    lock.try_lock().context("另一个打包任务正在运行")?;
     let stage_dir = tempfile::Builder::new()
         .prefix(".package-")
         .tempdir_in(&dist)?;
@@ -215,6 +225,7 @@ fn package(root: &Path, release: bool, ticket: Option<PathBuf>) -> Result<()> {
         release,
         &Manifest::new(),
     )?;
+    let version = version::prepare(root, release)?;
     let apps = compile(
         root,
         &["mixr-desktop", "mixr-display"],
@@ -225,6 +236,10 @@ fn package(root: &Path, release: bool, ticket: Option<PathBuf>) -> Result<()> {
     let mut inputs = Manifest::new();
     for (dest, src) in [
         ("MIXR.exe", apps.join("MIXR.exe")),
+        (
+            "MIXR.Codecs.dll",
+            root.join("vendor/ffmpeg/MIXR.Codecs.dll"),
+        ),
         (
             "modules/Network/MIXR.NetworkService.exe",
             network.join("mixr-network-service.exe"),
@@ -247,6 +262,13 @@ fn package(root: &Path, release: bool, ticket: Option<PathBuf>) -> Result<()> {
         "modules/Network/wintun.dll",
         &root.join("network/drivers/wintun/amd64/wintun.dll"),
         Some(WINTUN),
+    )?;
+    stage(
+        &dir,
+        &mut files,
+        cable::ARCHIVE,
+        &root.join("apps/xtask/drivers/Audio/VBCABLE_Driver_Pack46.zip"),
+        Some(cable::SHA256),
     )?;
     for (name, pin) in DRIVER_FILES {
         stage(
@@ -297,7 +319,7 @@ fn package(root: &Path, release: bool, ticket: Option<PathBuf>) -> Result<()> {
     let wizard = compile(root, &["mixr-installer"], release, &inputs)?;
     let wizard = wizard.join("MIXR-Setup.exe");
     let stem = format!(
-        "MIXR-{VERSION}-windows-x64{}{}",
+        "MIXR-{version}-windows-x64{}{}",
         if release { "" } else { "-debug" },
         if files.contains_key("ticket") {
             "-private"

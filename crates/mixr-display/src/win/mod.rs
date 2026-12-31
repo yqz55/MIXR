@@ -1,11 +1,12 @@
 use crate::{
-    server::{Backend, Inventory, Lease},
+    server::{AdditionalOutput, Backend, Inventory, Lease},
     *,
 };
 use anyhow::{Context, Result, bail, ensure};
 use std::{fs, path::PathBuf, time::Duration};
 mod consent;
 mod dpi;
+mod extension;
 pub use dpi::{Platform, platform};
 mod layout;
 use consent::Registration;
@@ -33,14 +34,13 @@ fn authorized(state: &Layout) -> Option<String> {
     let (r, scope) = Registration::current().ok()?;
     let selected = preference("super-output.v3").ok()?;
     let o = if selected.is_empty() {
-        if state.paths.len() != 1 {
-            return None;
-        }
+        // Attaching a second screen must not revoke the original primary's
+        // exact signed grant. A replacement primary still fails its ID check.
         state.outputs.iter().find(|o| o.primary() && !o.indirect)?
     } else {
         state.outputs.iter().find(|o| o.id == selected)?
     };
-    if o.path.is_empty() || o.id == demand_key() {
+    if state.independent(&o.id).is_err() || o.id == demand_key() {
         return None;
     }
     (r.native_screen? == Registration::native(&scope, &o.id)).then(|| o.id.clone())
@@ -59,18 +59,15 @@ pub(crate) struct Host {
     dpi: dpi::Dpi,
     device: Option<service::Device>,
     actual: Option<ScreenPlan>,
+    in_place: Option<ScreenPlan>,
 }
 pub fn outputs() -> Result<Vec<VirtualChoice>> {
-    Ok(Host::default().inspect(false)?.outputs)
+    // The local picker must allow changing a pin, including a disconnected one.
+    Ok(Host::default().inventory("")?.outputs)
 }
-impl Backend for Host {
-    fn inspect(&self, stream: bool) -> Result<Inventory> {
+impl Host {
+    fn inventory(&self, pin: &str) -> Result<Inventory> {
         let state = Layout::read()?;
-        let pin = if stream {
-            preference("capture-display")?
-        } else {
-            String::new()
-        };
         let allowed = authorized(&state);
         let mut outputs = vec![];
         let mut preferred = None;
@@ -92,18 +89,43 @@ impl Backend for Host {
             outputs,
             preferred: preferred.context("所选显示器已断开")?,
             can_create: pin.is_empty() && self.device.is_none() && service::available(),
+            capture_pinned: !pin.is_empty(),
             count: state.paths.len(),
         })
     }
+}
+impl Backend for Host {
+    fn extend(
+        &self,
+        fingerprint: &str,
+        token: &str,
+        request: &ExtendRequest,
+    ) -> Result<Box<dyn AdditionalOutput>> {
+        extension::open(fingerprint, token, request)
+    }
+    fn inspect(&self) -> Result<Inventory> {
+        self.inventory(&preference("capture-display")?)
+    }
+    fn capture_output(&self, index: usize) -> Result<String> {
+        let name = layout::capture_name(index)?;
+        let state = Layout::read()?;
+        let mut matches = state
+            .outputs
+            .iter()
+            .filter(|o| o.gdi.eq_ignore_ascii_case(&name));
+        let id = matches.next().context("当前采集显示器已断开")?.id.clone();
+        ensure!(matches.next().is_none(), "无法确认当前显示器");
+        Ok(id)
+    }
+    fn read_scale(&self, plan: &ScreenPlan) -> Result<ScreenScale> {
+        dpi::Dpi::default().apply(plan, None)
+    }
     fn apply(&mut self, l: &Lease, live: bool) -> Result<String> {
-        let inventory = self.inspect(l.stream)?;
+        let inventory = self.inspect()?;
         ensure!(inventory.preferred == l.original, "显示输出已变化");
         self.dpi.restore()?;
         let mut state = Layout::read()?;
-        ensure!(
-            state.paths.len() == state.outputs.len() && (!live || state.paths.len() == 1),
-            "显示拓扑已变化"
-        );
+        ensure!(state.paths.len() == state.outputs.len(), "显示拓扑已变化");
         let mut plan = l.plan.clone();
         let demand = plan.id == demand_key();
         let create = demand && self.device.is_none();
@@ -114,7 +136,9 @@ impl Backend for Host {
                 "显示授权或模式已变化"
             );
         }
-        self.previous.get_or_insert_with(|| state.clone());
+        if !live {
+            self.previous.get_or_insert_with(|| state.clone());
+        }
         if create {
             ensure!(
                 !live && inventory.can_create && state.outputs.iter().any(|o| o.id == l.original),
@@ -160,9 +184,31 @@ impl Backend for Host {
             None
         };
         ensure!(std::time::Instant::now() < l.deadline, "显示授权已过期");
-        layout::project(&state, &mut plan, panel, &mut self.changed)?;
+        if live {
+            ensure!(panel.is_none(), "不能独占投影正在串流的显示器");
+            let current = state.independent(&plan.id)?;
+            self.in_place
+                .get_or_insert(ScreenPlan::parse(&current.id, &current.mode())?);
+            if l.scale_only {
+                // Do not undo a local resolution change between menu and commit.
+                state.verified_output(&plan)?;
+            } else {
+                layout::resize(&state, &plan)?;
+            }
+            self.actual = Some(plan.clone());
+        } else {
+            ensure!(
+                !l.scale_only && self.in_place.is_none(),
+                "缩放不能切换显示器"
+            );
+            layout::project(&state, &mut plan, panel, &mut self.changed)?;
+        }
         let next = Layout::read()?;
-        let target = next.verified(&plan)?;
+        let target = if live {
+            next.verified_output(&plan)?
+        } else {
+            next.verified(&plan)?
+        };
         let label = format!("{} · {}", target.name, target.mode());
         self.actual = Some(plan);
         Ok(label)
@@ -176,7 +222,7 @@ impl Backend for Host {
             return false;
         };
         Layout::read().is_ok_and(|s| {
-            s.verified(plan).is_ok_and(|o| match &self.device {
+            s.verified_output(plan).is_ok_and(|o| match &self.device {
                 Some(d) => {
                     l.plan.id == demand_key() && d.alive() && layout::owned(&o.path, d.panel())
                 }
@@ -190,6 +236,10 @@ impl Backend for Host {
     fn restore(&mut self) -> Result<bool> {
         let confirmed = self.dpi.restore().is_ok();
         self.dpi = dpi::Dpi::default();
+        if let (Some(original), Some(actual)) = (&self.in_place, &self.actual) {
+            layout::restore_output(original, actual)?;
+        }
+        self.in_place = None;
         self.actual = None;
         let result = if self.changed {
             self.previous
@@ -211,6 +261,10 @@ pub fn require_protected(path: &std::path::Path) -> anyhow::Result<()> {
 }
 pub fn user_sid() -> anyhow::Result<String> {
     consent::sid(unsafe { windows_sys::Win32::System::Threading::GetCurrentProcess() })
+}
+pub fn process_sid(process: &std::os::windows::io::OwnedHandle) -> anyhow::Result<String> {
+    use std::os::windows::io::AsRawHandle;
+    consent::sid(process.as_raw_handle())
 }
 pub fn capture_gdi() -> Result<Option<String>> {
     let id = preference("capture-display")?;

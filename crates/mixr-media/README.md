@@ -1,32 +1,48 @@
 # MIXR 媒体模块
 
-每个视频会话自行创建采集器、编码器、解码器、声音端点和输入状态。桌面端在 [mixr-runtime](../mixr-runtime/src/stream.rs) 验证设备、权限与活动标签，再调用这里的接口。文件传输只复用 [帧格式](src/wire.rs)。剪贴板与指针记录由 [mixr-clipboard](../mixr-clipboard/src/lib.rs) 处理。
+自 0.6.0 起，桌面操作和游戏使用同一条串流链路。主机同时只接收一台主控端的视频连接，文件传输使用独立会话。两端通过 v2 协议协商 `DisplayTabs`。每个新增显示器的串流需持有同一主控端的显示授权，首帧即绑定指定输出。多屏期间不允许采集源丢失后自动回退到其他屏。
+
+串流固定使用被控端当前采集显示器的像素尺寸。切换显示器、进入或退出超级屏、调整系统分辨率都会更新编码尺寸。奇数宽高向下取偶数，单边范围为 16–16384 像素，总像素数至多为 8192×4320。旧设备资料中的编码尺寸上限会被忽略。v2 协议继续使用 0×0 表示跟随原屏。
+
+[设备偏好](../mixr-core/src/devices.rs)按设备保存帧率、码率、声道、指针模式和功能开关。新设备默认使用 60 FPS、20 Mbps、立体声、SDR 和 4:2:0。串流目标码率允许 0.5–500 Mbps，内部以整数 Kbps 传输。控制中心和工作台共用 5、10、20、40、80 Mbps 五档和自定义滑块。在线改画质时，主机成功生成新画面后再保存设置。
+
+编码器使用指定的固定目标码率，实际流量随内容和传输开销变化。旧设备偏好中的自动调节标志不再读取，v2 协议保留兼容字段。
 
 ## 画面
 
-- [采集](src/platform/capture.rs) 根据显示器名称找到 DXGI 输出，读取桌面复制纹理。SDR 可回退到 GDI。每次采集和输入前都要确认当前线程仍在活动的交互桌面。
-- [系统编解码](src/platform/codec.rs) 通过 Windows Media Foundation 处理 H.264 和可用的 HEVC Main10。解码时按有效画面矩形去掉编码器添加的对齐行。
-- [软件编解码](src/platform/software.rs) 使用 Rust 的 oxideav-h264。全色度请求直接采用 4:4:4。系统编码器无法初始化时可回退到 H.264，十位画面使用 High 10 或 High 4:4:4。高规格软件编码根据目标码率选择固定量化参数，实际码率取决于画面复杂度。单轴最大 8176 像素。
-- [HDR 处理](src/platform/hdr.rs) 需要系统开启 HDR，并能复制 scRGB 纹理。发送前转换到 BT.2020 与 PQ。当前控制端用色调映射输出 8 位 RGBA。游戏高帧率、HDR 实机显示和旋转屏幕需按硬件验证。
+- [采集](src/platform/capture.rs)优先用 [Windows Graphics Capture](src/platform/wgc.rs) 采集选定的普通屏或超级屏，启动前关闭并核对系统光标采集。不可用时回退到 DXGI 桌面复制，SDR 还可回退到 GDI。回退路径无法剥离驱动已经画进像素的光标。应用自行绘制的指针仍属于视频内容。采集和输入前都要确认当前线程仍在活动的交互桌面。
+- Rust 通过 [FFmpeg 接口](src/platform/codec/ffi.rs)调用 `MIXR.Codecs.dll`。Windows 构建使用 [vendor/ffmpeg](../../vendor/ffmpeg/) 中的 DLL 和导入库 `MIXRCodecs.lib`。发布包把 DLL 放在 `MIXR.exe` 同目录。
+- [编码器](src/platform/codec.rs)在 SDR 下使用 H.264，在 HDR 下使用 HEVC。硬件编码依次尝试 NVIDIA NVENC、Intel QSV、AMD AMF，软件编码使用 x264 或 x265。4:4:4 跳过 QSV 和 AMF。能否使用硬件路径取决于设备、驱动和所选格式。
+- 解码 4:2:0 时优先尝试 D3D11VA，硬件路径不可用时回退到软件解码。4:4:4 使用软件解码。
+- [HDR 采集](src/platform/hdr.rs)要求系统开启 HDR 且可复制 scRGB 纹理。控制端的 [D3D11 呈现器](src/platform/presenter.rs)在输出支持时使用 10 位 BT.2020 PQ。回退到 egui 纹理时，HDR 画面会映射到 8 位 SDR。
 
 ## 声音和输入
 
-[WASAPI](src/platform/sound.rs) 只采集默认播放设备的回环声音，每包 10 毫秒、48 kHz。[Opus](src/audio.rs) 采用 2、6 或 8 声道，保留离散扬声器顺序。输入用 [固定记录](src/input.rs)，控制端通过 XInput 读取单个手柄。主机需要已安装的兼容 ViGEmBus 驱动。会话释放时仅松开本会话按下的按键与鼠标按钮。
+[会话调度](../mixr-runtime/src/stream.rs)根据主机许可和控制端开关启用各项功能。键鼠、手柄、声音和剪贴板各自有独立开关。显示控制使用单独的主机权限。
+
+- [音频与剪贴板](../mixr-runtime/src/channels.rs)各有独立工作线程。音频队列最多保留最近三包，剪贴板只保留最近一次变化。关闭对应功能会清除待处理数据。
+- [系统声音](src/platform/sound.rs)从被控端默认播放设备回环采集，每包 10 毫秒、48 kHz。[Opus](src/audio.rs)采用 2、6 或 8 声道，保留离散扬声器顺序。调节被控端系统音量与在主控端收听声音是两项独立操作。
+- [仅在主控端播放](../mixr-runtime/src/channels/listen.rs)由两端协商，要求正在收听、标签选中且有声音权限。被控端在回环启动成功后临时静音同一输出，期间禁止写系统音量。用户手动取消静音或换设备会结束独听。默认回环使用静音前的混音，实际效果取决于声卡和驱动。
+- 开启麦克风转发后，主控端采集 Windows 默认录音设备，以 48 kHz 双声道 Opus 发送给被控端。[VB-CABLE 适配器](src/platform/sound/cable.rs)写入立体声播放端点，录音端点临时成为被控端默认输入。虚拟线永远不会被 MIXR 选作系统输出，缺少虚拟线时也不会改用扬声器播放麦克风声音。
+- [音频路由](src/platform/sound/routing.rs)统一管理权限复核、三种 Windows 角色的原设备 ID、临时静音和条件恢复。操作前将恢复信息写入 `HKCU\Software\MIXR\Audio`。每个用户同时每个方向只允许一次占用。临时设置生效期间，同一个 MIXR 二进制以 `--audio-watch` 模式等待管道关闭。异常退出后尝试恢复，未完成的记录在下次正式启动时重试。恢复记录不含音频数据。
+- [设备命名](src/platform/sound/names.rs)只接受标准版适配器与对应方向的已知端点，按安装记录中的 `audioManaged` 标记决定是否托管名称。立体声播放和录音同名，额外的 16 声道端点只改显示名，不能充当麦克风写入端。
+- Windows 安装器自动安装并启用 VB-Audio 标准版 [VB-CABLE](https://www.vb-cable.com/)。只有安装器调用端点启用逻辑。会话中的真实麦克风转发默认关闭。VB-CABLE 采用捐赠软件模式，欢迎捐赠或购买许可。专业用途请参阅[原厂许可说明](https://vb-audio.com/Services/licensing.htm)。
+- [剪贴板](../mixr-clipboard/src/lib.rs)支持文本和 PNG。每次启用先记录当前序号，后续复制才触发同步。剪贴板和声音跟随选中的标签，切到本机应用时仍有效。键鼠和手柄需要串流窗口在前台。
+- [指针状态](../mixr-runtime/src/stream/cursor.rs)独立于剪贴板。主控端模式保持视频无指针，在本机鼠标位置显示被控端的指针，跟随形状、热点和显隐变化。被控端模式隐藏画面内的本机指针，由被控端在采集时合成指针，支持 SDR 和 HDR。
+- 两端通过 v2 串流协商[指针图像](src/platform/cursor.rs)支持。首次显示、图像变化、切换采集区域或切回主控端模式时发送位图，最大 256×256 像素，保留透明度和反色掩码。旧端未协商时仅传递基础形状和状态。原始尺寸、图案和点击位置完全相同时，系统等待和忙碌指针沿用本机动画。其他情况显示被控端的位图快照。
+- [游戏鼠标](../../apps/desktop/src/video/native_input/game.rs)在可见画面中心的 5×5 物理像素内限制光标，复用 winit 已注册的原始输入窗口。前台相对位移、按钮、滚轮和按键按 Windows 消息到达顺序入队，不累加同一 UI 批次的位移。单轴超过 10000 时拆分发送，拒绝绝对设备报告和单轴超过 65535 的异常值。普通模式仍用按 DPI 校正的绝对坐标。
+- [键鼠和手柄](src/platform/controls.rs)分别释放。控制端使用 XInput 读取一个手柄，主机需要兼容的 ViGEmBus 驱动。关闭手柄或拔出设备时，控制端停止震动并通知主机移除虚拟手柄。
 
 ## 传输
 
-[游戏视频](src/game.rs) 只连接已认证 TCP 会话两端的相同地址和端口。每次新会话单独生成密钥和探测随机数，经过上层 TLS 通道交换。每个 [RTP 数据报](src/rtp.rs) 长 1088 字节，1024 字节有效载荷，每组最多 200 个数据片，另加 20% 冗余，最多四组。认证失败、过期、重复的分片不得推进播放进度。超过 819192 字节的单帧或连续恢复失败会让上层转回可靠通道。纠错系数与原版 nanors 的 GameStream 布局一致，见 [归属说明](../../licenses/Recovery-LICENSE.txt)。
+[串流视频](src/game.rs)优先通过已认证的 TCP 会话协商 UDP，使用相同的对端地址和端口。每次新会话单独生成密钥和探测随机数，经过上层 TLS 通道交换。每个 [RTP 数据报](src/rtp.rs)长 1088 字节，1024 字节有效载荷，每组最多 200 个数据片，另加 20% 冗余，最多四组。认证失败、过期、重复的分片不得推进播放进度。超过 819192 字节的单帧或连续恢复失败会让上层转回可靠通道。声音、输入和剪贴板使用可靠通道。纠错系数与原版 nanors 的 GameStream 布局一致，见[归属说明](../../licenses/Recovery-LICENSE.txt)。
 
 ## 本地测试
 
-在工作区根目录执行以下命令。常规测试使用合成图像、离线声音样本、本机回环套接字和测试专用管道。不会读取桌面帧、写入系统剪贴板、安装驱动或切换显示模式。
+可在工作区根目录运行以下测试命令。
 
 ```powershell
-cargo test --locked -p mixr-media -p mixr-clipboard -p mixr-display
+cargo test --locked -p mixr-media -p mixr-clipboard -p mixr-display -p mixr-runtime
 ```
 
-可选测试要求系统已注册 HEVC Main10 编码器和解码器。
-
-```powershell
-cargo test --locked -p mixr-media hevc_system_roundtrip -- --ignored
-```
+本机测试包括合成帧编解码、码率协商、指针图像往返和 HDR 指针合成。双机延迟、持续帧率、目标机器实际启用的编解码器、HDR 输出、手柄和权限切换仍需实机验证。详见[验证记录](../../docs/verification.md)。

@@ -1,5 +1,4 @@
 use crate::{
-    apps::Apps,
     identity::Identity,
     link::{self, Link},
     *,
@@ -20,8 +19,58 @@ use std::{
 };
 pub(crate) struct Visit {
     pub row: Visitor,
+    pub stop: Arc<AtomicBool>,
     pub since: Instant,
     pub peer: Peer,
+    pub capture: CaptureTarget,
+    pub lock_on_leave: bool,
+    unverified_since: Option<Instant>,
+}
+/// Published by the encoder after resolving the actual Windows output.
+/// Never accept the remote peer's list of occupied displays.
+#[derive(Clone, Default)]
+pub(crate) struct CaptureTarget {
+    pub gdi: Arc<Mutex<Option<String>>>,
+    pub strict: Arc<AtomicBool>,
+    pub paused: Arc<AtomicBool>,
+    pub extension: Option<String>,
+}
+impl Visit {
+    fn check_output(&mut self, authorized: bool, resolved: Option<&str>, now: Instant) {
+        if !authorized {
+            self.stop.store(true, Release);
+            return;
+        }
+        if let Some(name) = resolved {
+            if self
+                .capture
+                .gdi
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|s| !s.eq_ignore_ascii_case(name))
+            {
+                self.stop.store(true, Release);
+                return;
+            }
+            self.unverified_since = None;
+            self.capture.paused.store(false, Release);
+        } else {
+            // Windows may briefly report an incomplete topology after removing
+            // a neighboring display. Never capture or inject against stale bounds.
+            self.capture.paused.store(true, Release);
+            let since = self.unverified_since.get_or_insert(now);
+            if now.duration_since(*since) >= Duration::from_secs(2) {
+                self.stop.store(true, Release);
+            }
+        }
+    }
+}
+impl Drop for Visit {
+    fn drop(&mut self) {
+        // A removed visitor may still have an encoding thread in a driver call.
+        self.stop.store(true, Release);
+    }
 }
 pub(crate) struct Data {
     pub profile: Profile,
@@ -31,8 +80,7 @@ pub(crate) struct Data {
     pub grants: Grants,
     pub visitors: HashMap<u64, Visit>,
     pub message: String,
-    pub apps: Apps,
-    pub display: mixr_display::Server,
+    release_display: bool,
 }
 impl Data {
     fn age(&self) -> u64 {
@@ -49,21 +97,49 @@ impl Data {
                 .find(&peer.address)
                 .is_some_and(|p| p.matches(&peer.address, &peer.fingerprint))
     }
+    fn video(&self) -> impl Iterator<Item = &Visit> {
+        self.visitors
+            .values()
+            .filter(|v| v.row.kind == Kind::Playback)
+    }
     fn can_control(&self, peer: &Peer) -> bool {
-        let mut video = self.visitors.values().filter(|v| v.row.kind != Kind::Files);
-        let single = video.next().is_some_and(|v| {
-            v.peer.matches(&peer.address, &peer.fingerprint) && v.row.rights & 1 != 0
-        });
-        single && video.next().is_none()
+        self.video().any(|v| !v.stop.load(Acquire))
+            && self.video().all(|v| {
+                v.peer.matches(&peer.address, &peer.fingerprint)
+                    && v.row.rights & rights::DISPLAY != 0
+            })
+    }
+    fn occupied(&self) -> Result<Vec<String>> {
+        let mut streams = self
+            .video()
+            .filter(|v| !v.stop.load(Acquire))
+            .collect::<Vec<_>>();
+        streams.sort_by_key(|v| v.since);
+        streams
+            .into_iter()
+            .map(|v| {
+                ensure!(
+                    !v.capture.paused.load(Acquire),
+                    "显示器正在切换，请稍后重试"
+                );
+                v.capture
+                    .gdi
+                    .lock()
+                    .unwrap()
+                    .clone()
+                    .context("显示器正在切换，请稍后重试")
+            })
+            .collect()
+    }
+    fn freeze_outputs(&self, on: bool) {
+        for v in self.video() {
+            v.capture.strict.store(on, Release);
+        }
     }
     fn revoke(&mut self) {
         self.grants.clear();
         self.visitors.clear();
-        if self.display.busy() {
-            if let Err(e) = self.display.release() {
-                self.message = e.to_string()
-            }
-        }
+        self.release_display = true;
     }
     fn control(&mut self, peer: &Peer, action: &str, data: &str) -> Result<String> {
         ensure!(self.trusted(peer), "设备授权已过期");
@@ -71,39 +147,117 @@ impl Data {
             return self.directory.mesh(&self.status, self.age());
         }
         ensure!(!self.profile.block_incoming, "此电脑已暂停远程访问");
-        if action.starts_with("super-") {
-            let can = self.can_control(peer);
-            return self
-                .display
-                .handle(&peer.address, &peer.fingerprint, action, data, can);
-        }
         ensure!(data.is_empty(), "不接受额外参数");
         match action {
             "mixr-status" => Ok("11".into()),
-            "mixr-applications" => Ok(serde_json::to_string(&self.apps.names())?),
-            "mixr-stop-application" => {
-                ensure!(
-                    !self.visitors.values().any(|v| v.row.kind == Kind::Playback),
-                    "请先断开串流"
-                );
-                self.apps.quit()?;
-                Ok("ok".into())
-            }
             _ => {
                 let k = Kind::from_action(action).context("未知操作")?;
                 let token = self.grants.issue(peer, k, Instant::now())?;
                 let mut grant = json!({"Token":token});
                 if k == Kind::Playback {
-                    grant["Current"] = json!(self.apps.current());
-                    grant["Apps"] = json!(self.apps.names())
+                    grant["Volume"] = json!(true);
+                    grant["MicrophoneCable"] = json!(true);
+                    grant["ListenOnly"] = json!(true);
+                    grant["DisplayTabs"] = json!(true);
+                } else if k == Kind::Files {
+                    grant["FileEdits"] = json!(true);
                 }
                 Ok(grant.to_string())
             }
         }
     }
+    fn admit(&mut self, peer: &Peer, open: &Open, output: Option<String>) -> Result<u64> {
+        let kind = open.check()?;
+        ensure!(
+            !self.profile.block_incoming && self.trusted(peer),
+            "禁止来访"
+        );
+        let now = Instant::now();
+        self.grants.consume(&open.token, peer, kind, now)?;
+        let mut rights = open.rights;
+        let mut caps = open.rights;
+        if let Some(token) = &open.extension {
+            ensure!(self.can_control(peer), "没有同一设备的显示器控制权限");
+            let name = output.as_ref().context("扩展显示器授权无效")?;
+            for v in self.video().filter(|v| !v.stop.load(Acquire)) {
+                ensure!(
+                    v.capture.extension.as_ref() != Some(token)
+                        && v.capture
+                            .gdi
+                            .lock()
+                            .unwrap()
+                            .as_ref()
+                            .is_some_and(|s| !s.eq_ignore_ascii_case(name)),
+                    "该显示器已在串流或正在切换"
+                );
+                // Opening another tab cannot regain permissions removed on the host.
+                rights &= v.row.rights;
+                caps &= v.row.caps;
+            }
+        } else if kind == Kind::Playback {
+            ensure!(self.video().next().is_none(), "已有串流");
+        }
+        let id = rand::random::<u64>();
+        let row = Visitor {
+            id,
+            address: peer.address.clone(),
+            name: peer.name.clone(),
+            kind,
+            rights,
+            caps,
+            seconds: 0,
+        };
+        self.visitors.insert(
+            id,
+            Visit {
+                stop: Arc::new(AtomicBool::new(false)),
+                row,
+                since: now,
+                peer: peer.clone(),
+                capture: CaptureTarget {
+                    gdi: Arc::new(Mutex::new(output)),
+                    extension: open.extension.clone(),
+                    ..Default::default()
+                },
+                lock_on_leave: false,
+                unverified_since: None,
+            },
+        );
+        Ok(id)
+    }
+
+    fn visitor(&mut self, id: u64, rights: Option<i32>) {
+        let Some(visit) = self.visitors.get(&id) else {
+            return;
+        };
+        let video = visit.row.kind == Kind::Playback;
+        // A single visitor controls the whole desktop, including every window
+        // opened on this connection. File permissions are always independent.
+        self.visitors.retain(|&key, v| {
+            if key != id && !(video && v.row.kind == Kind::Playback) {
+                return true;
+            }
+            if let Some(rights) = rights {
+                v.row.rights = rights & v.row.caps;
+                return v.capture.extension.is_none() || v.row.rights & rights::DISPLAY != 0;
+            }
+            false
+        });
+        if video && rights.is_none_or(|mask| mask & rights::DISPLAY == 0) {
+            self.release_display = true;
+        }
+    }
+
+    fn finish_video(&mut self, id: u64) -> Option<(Visit, bool)> {
+        let stream = self.visitors.remove(&id)?;
+        Some((stream, self.video().next().is_none()))
+    }
 }
 pub(crate) struct Shared {
     pub state: Mutex<Data>,
+    // Driver operations can take seconds. Never wait on this lock while
+    // holding state, which is also needed for every input and media packet.
+    pub display: Mutex<mixr_display::Server>,
     pub id: Option<Identity>,
     pub stop: AtomicBool,
     refresh: AtomicBool,
@@ -129,10 +283,153 @@ impl Shared {
     }
     pub fn request(&self, p: &Peer, action: &str, data: Option<String>) -> Result<String> {
         let mut link = self.dial(p)?;
+        if action.starts_with("super-") {
+            link.display_timeout()?;
+        }
         link.send_control(&Control::new(action, data))?;
         let response = link.receive_control()?;
         ensure!(self.data().trusted(p), "设备已被撤销");
         response.response(action)
+    }
+    fn release_revoked(&self, display: &mut mixr_display::Server) -> Result<()> {
+        let release = std::mem::take(&mut self.data().release_display);
+        if release {
+            display.release()?;
+            self.data().freeze_outputs(false);
+        }
+        Ok(())
+    }
+    fn control(&self, peer: &Peer, action: &str, data: &str) -> Result<String> {
+        if !action.starts_with("super-") {
+            return self.data().control(peer, action, data);
+        }
+        let mut display = self.display.lock().unwrap();
+        self.release_revoked(&mut display)?;
+        let (can, request) = {
+            let d = self.data();
+            ensure!(
+                d.trusted(peer) && !d.profile.block_incoming,
+                "设备授权已过期"
+            );
+            let can = d.can_control(peer);
+            if action == "super-end" {
+                for v in d.video() {
+                    if v.peer.matches(&peer.address, &peer.fingerprint)
+                        && v.capture.extension.as_deref() == Some(data)
+                    {
+                        v.stop.store(true, Release);
+                    }
+                }
+            }
+            let request = if action == "super-extend" {
+                ensure!(can, "没有可控制的活动视频会话");
+                let mut req: mixr_display::ExtendRequest = serde_json::from_str(data)?;
+                req.occupied = d.occupied()?;
+                let payload = serde_json::to_string(&req)?;
+                d.freeze_outputs(true);
+                Some(payload)
+            } else {
+                None
+            };
+            (can, request)
+        };
+        let result = display.handle(
+            &peer.address,
+            &peer.fingerprint,
+            action,
+            request.as_deref().unwrap_or(data),
+            can,
+        );
+        // Display setup may have raced a revocation or a host-side disconnect.
+        self.release_revoked(&mut display)?;
+        let d = self.data();
+        d.freeze_outputs(display.has_extensions());
+        ensure!(
+            action == "super-end" || (d.trusted(peer) && d.can_control(peer)),
+            "显示器权限已撤销"
+        );
+        result
+    }
+    fn tick_display(&self) -> Result<()> {
+        let Ok(mut display) = self.display.try_lock() else {
+            return Ok(());
+        };
+        self.release_revoked(&mut display)?;
+        let active = display.owner().is_some_and(|(a, f)| {
+            self.data()
+                .video()
+                .any(|v| v.peer.matches(a, f) && v.row.rights & rights::DISPLAY != 0)
+        });
+        display.observe_media(active);
+        display.tick();
+        let extensions = {
+            let d = self.data();
+            d.freeze_outputs(display.has_extensions());
+            d.video()
+                .filter_map(|v| Some((v.row.id, v.peer.clone(), v.capture.extension.clone()?)))
+                .collect::<Vec<_>>()
+        };
+        for (id, peer, token) in extensions {
+            let current = display
+                .extension_gdi(&peer.address, &peer.fingerprint, &token)
+                .ok();
+            let authorized = display.extension_alive(&peer.address, &peer.fingerprint, &token);
+            if let Some(v) = self.data().visitors.get_mut(&id) {
+                v.check_output(authorized, current.as_deref(), Instant::now());
+            }
+        }
+        Ok(())
+    }
+    fn admit(&self, peer: &Peer, open: &Open) -> Result<u64> {
+        if open.check()? == Kind::Files {
+            return self.data().admit(peer, open, None);
+        }
+        let mut display = self.display.lock().unwrap();
+        self.release_revoked(&mut display)?;
+        let output = open
+            .extension
+            .as_ref()
+            .map(|token| display.extension_gdi(&peer.address, &peer.fingerprint, token))
+            .transpose()?;
+        let mut d = self.data();
+        ensure!(!self.stop.load(Acquire) && !d.release_display, "禁止来访");
+        d.admit(peer, open, output)
+    }
+    fn finish(&self, id: u64, kind: Kind) {
+        if kind == Kind::Files {
+            self.data().visitors.remove(&id);
+            return;
+        }
+        let mut display = self.display.lock().unwrap();
+        let Some((visit, last)) = self.data().finish_video(id) else {
+            return;
+        };
+        let result = if last {
+            display.release()
+        } else if let Some(token) = &visit.capture.extension {
+            display.handle(
+                &visit.peer.address,
+                &visit.peer.fingerprint,
+                "super-end",
+                token,
+                false,
+            )
+        } else {
+            display.release_primary()
+        };
+        if let Err(e) = result {
+            self.data().message = e.to_string();
+        }
+        self.data().freeze_outputs(display.has_extensions());
+        if last
+            && visit.lock_on_leave
+            && visit.row.rights & rights::KEYBOARD != 0
+            && mixr_media::desktop_active()
+        {
+            unsafe {
+                windows_sys::Win32::System::Shutdown::LockWorkStation();
+            }
+        }
     }
     fn update(&self) -> Result<()> {
         let path = vault::system()?.join("status.json");
@@ -232,14 +529,10 @@ impl Shared {
                                 .map_err(|e| d.message = e.to_string())
                                 .ok();
                         }
-                        let active = d.display.owner().is_some_and(|(a, f)| {
-                            d.visitors
-                                .values()
-                                .any(|v| v.peer.matches(a, f) && v.row.rights & 1 != 0)
-                        });
-                        d.display.observe_media(active);
-                        d.display.tick()
                     }
+                }
+                if let Err(e) = self.tick_display() {
+                    self.data().message = e.to_string();
                 }
             }
             if let Some(ref l) = listener {
@@ -254,7 +547,8 @@ impl Shared {
             }
             thread::sleep(Duration::from_millis(20))
         }
-        self.data().revoke()
+        self.data().revoke();
+        let _ = self.display.lock().unwrap().release();
     }
     fn accept(self: Arc<Self>, socket: std::net::TcpStream, ip: String, slot: Slot) -> Result<()> {
         let local = socket.local_addr()?.ip().to_string();
@@ -263,8 +557,8 @@ impl Shared {
         let mut wire = Link::connect(socket, &peer, self.identity()?, true)?;
         let c = wire.receive_control()?;
         let data = c.data.as_deref().unwrap_or("");
-        if c.action != "mixr-session-v1" {
-            let outcome = self.data().control(&peer, &c.action, data);
+        if c.action != "mixr-session-v2" {
+            let outcome = self.control(&peer, &c.action, data);
             let mut reply = Control::new(&c.action, None);
             match outcome {
                 Ok(v) => reply.data = Some(v),
@@ -275,41 +569,25 @@ impl Shared {
         }
         ensure!(data.len() <= 2048, "请求过长");
         let open: Open = serde_json::from_str(data)?;
-        let kind = open.check()?;
         let _stream = Slot::acquire(self.clone(), true).context("会话已满")?;
         drop(slot);
-        let id = rand::random::<u64>();
-        {
-            let mut d = self.data();
-            ensure!(
-                !self.stop.load(Acquire) && !d.profile.block_incoming && d.trusted(&peer),
-                "禁止来访"
-            );
-            d.grants.consume(&open.token, &peer, kind, Instant::now())?;
-            if kind == Kind::Playback {
-                ensure!(!d.visitors.values().any(|v| v.row.kind == kind), "已有串流");
-                d.apps.launch(&open.application)?
+        let kind = open.check()?;
+        ensure!(!self.stop.load(Acquire), "禁止来访");
+        let id = self.admit(&peer, &open);
+        let id = match id {
+            Ok(id) => id,
+            Err(e) => {
+                let _ = wire.send(&mixr_media::Frame::new(
+                    mixr_media::Op::Failure,
+                    0,
+                    0,
+                    e.to_string().into_bytes(),
+                ));
+                return Err(e);
             }
-            let row = Visitor {
-                id,
-                address: ip,
-                name: peer.name.clone(),
-                kind,
-                rights: open.rights,
-                caps: open.rights,
-                seconds: 0,
-            };
-            d.visitors.insert(
-                id,
-                Visit {
-                    row,
-                    since: Instant::now(),
-                    peer: peer.clone(),
-                },
-            );
-        }
+        };
         let result = crate::stream::serve(&self, &peer, id, open, &mut wire);
-        self.data().visitors.remove(&id);
+        self.finish(id, kind);
         if result.is_err() {
             let _ = wire.send(&mixr_media::Frame::new(
                 mixr_media::Op::Failure,
@@ -385,11 +663,11 @@ impl Runtime {
             grants: Grants::default(),
             visitors: HashMap::new(),
             message,
-            apps: Apps::load()?,
-            display: mixr_display::Server::default(),
+            release_display: false,
         });
         let s = Arc::new(Shared {
             state,
+            display: Mutex::new(mixr_display::Server::default()),
             id,
             stop: false.into(),
             refresh: true.into(),
@@ -407,6 +685,7 @@ impl Runtime {
     }
     pub fn snapshot(&self) -> Snapshot {
         let d = self.shared.data();
+        let primary = d.video().min_by_key(|v| v.since).map(|v| v.row.id);
         Snapshot {
             profile: d.profile.clone(),
             status: d.status.clone(),
@@ -414,13 +693,13 @@ impl Runtime {
             visitors: d
                 .visitors
                 .values()
+                .filter(|v| v.row.kind != Kind::Playback || Some(v.row.id) == primary)
                 .map(|v| Visitor {
                     seconds: v.since.elapsed().as_secs(),
                     ..v.row.clone()
                 })
                 .collect(),
             message: d.message.clone(),
-            applications: d.apps.names(),
         }
     }
     pub fn refresh(&self) {
@@ -443,28 +722,16 @@ impl Runtime {
         Ok(())
     }
     pub fn visitor(&self, id: u64, rights: Option<i32>) {
-        let mut d = self.shared.data();
-        if let Some(rights) = rights {
-            if let Some(v) = d.visitors.get_mut(&id) {
-                v.row.rights = rights & v.row.caps
-            }
-        } else {
-            d.visitors.remove(&id);
-        }
-    }
-    pub fn register(&self, name: String, path: String) -> Result<()> {
-        self.shared.data().apps.register(name, path)
+        self.shared.data().visitor(id, rights);
     }
     pub fn set_address(&self, address: Option<String>) {
         let s = self.shared.clone();
         thread::spawn(move || {
             let result = (|| -> Result<String> {
                 let p = {
+                    let display = s.display.lock().unwrap();
                     let d = s.data();
-                    ensure!(
-                        d.visitors.is_empty() && !d.display.busy(),
-                        "请先断开活动会话"
-                    );
+                    ensure!(d.visitors.is_empty() && !display.busy(), "请先断开活动会话");
                     d.directory
                         .members(Instant::now())
                         .iter()
@@ -482,19 +749,38 @@ impl Runtime {
         });
     }
     pub fn connect(&self, d: Device, k: Kind) -> Session {
-        let (tx, commands) = mpsc::sync_channel(256);
+        self.open(d, k, None)
+    }
+    /// The host binds the second stream to the granted output before capture begins.
+    pub fn connect_extension(&self, d: Device, token: String) -> Session {
+        self.open(d, Kind::Playback, Some(token))
+    }
+    fn open(&self, d: Device, k: Kind, extension: Option<String>) -> Session {
+        let (tx, commands) = mpsc::sync_channel(1024);
         let (events, rx) = mpsc::channel();
         let image = Arc::new(Mutex::new(None));
-        let closed = Arc::new(AtomicBool::new(false));
+        let state = Arc::new(SessionState::default());
+        let presentation = mixr_media::Presentation::default();
         let session = Session {
+            presentation: presentation.clone(),
             tx,
             rx,
             image: image.clone(),
-            closed: closed.clone(),
+            state: state.clone(),
         };
         let s = self.shared.clone();
         thread::spawn(move || {
-            if let Err(e) = crate::stream::client(&s, d, k, commands, &events, &image, &closed) {
+            if let Err(e) = crate::stream::client(
+                &s,
+                d,
+                k,
+                extension,
+                commands,
+                &events,
+                image,
+                presentation,
+                &state,
+            ) {
                 let _ = events.send(Event::Error(e.to_string()));
             }
             let _ = events.send(Event::Closed);
@@ -517,10 +803,7 @@ impl Runtime {
     }
     pub fn request(&self, d: &Device, action: &str, data: Option<String>) -> Result<String> {
         ensure!(
-            matches!(
-                action,
-                "mixr-status" | "mixr-applications" | "mixr-stop-application" | "mesh-view-v1"
-            ) || action.starts_with("super-"),
+            matches!(action, "mixr-status" | "mesh-view-v1") || action.starts_with("super-"),
             "未知设备操作"
         );
         let peer = self
@@ -549,11 +832,16 @@ mod tests {
             fingerprint: "B".repeat(64),
             ..Peer::default()
         };
+        let other = Peer {
+            address: "10.77.84.4".into(),
+            fingerprint: "C".repeat(64),
+            ..Peer::default()
+        };
         let mut directory = Directory::default();
         directory.replace(
             &me.address,
             &me.fingerprint,
-            vec![me.clone(), p.clone()],
+            vec![me.clone(), p.clone(), other],
             Instant::now(),
         )?;
         let status = Status {
@@ -570,8 +858,7 @@ mod tests {
                 grants: Grants::default(),
                 visitors: HashMap::new(),
                 message: String::new(),
-                apps: Apps::default(),
-                display: mixr_display::Server::default(),
+                release_display: false,
             },
             p,
         ))
@@ -582,7 +869,7 @@ mod tests {
         let grant: Value = serde_json::from_str(&d.control(&p, "mixr-files", "")?)?;
         let token = grant["Token"].as_str().unwrap();
         assert_eq!(token.len(), 44);
-        assert!(d.control(&p, "mixr-playback", "path").is_err());
+        assert!(d.control(&p, Kind::Playback.action(), "path").is_err());
         d.profile.block_incoming = true;
         d.revoke();
         assert!(d.trusted(&p));
@@ -600,30 +887,185 @@ mod tests {
         Ok(())
     }
     #[test]
-    fn display_requires_exclusive_authorized_video() -> Result<()> {
+    fn primary_stream_is_exclusive_and_file_transfers_remain_independent() -> Result<()> {
         let (mut d, p) = setup()?;
-        let visitor = |id, kind| Visit {
-            row: Visitor {
-                id,
-                kind,
-                rights: if kind == Kind::Files { 0 } else { 1 },
-                caps: 1,
-                seconds: 0,
-                address: p.address.clone(),
-                name: "other".into(),
-            },
-            since: Instant::now(),
-            peer: p.clone(),
+        let connect = |d: &mut Data, kind: Kind| -> Result<u64> {
+            let grant: Value = serde_json::from_str(&d.control(&p, kind.action(), "")?)?;
+            assert_eq!(
+                grant["Volume"].as_bool(),
+                (kind == Kind::Playback).then_some(true)
+            );
+            assert_eq!(
+                grant["MicrophoneCable"].as_bool(),
+                (kind == Kind::Playback).then_some(true)
+            );
+            assert_eq!(
+                grant["ListenOnly"].as_bool(),
+                (kind == Kind::Playback).then_some(true)
+            );
+            assert_eq!(
+                grant["DisplayTabs"].as_bool(),
+                (kind == Kind::Playback).then_some(true)
+            );
+            assert_eq!(
+                grant["FileEdits"].as_bool(),
+                (kind == Kind::Files).then_some(true)
+            );
+            let token = grant["Token"].as_str().unwrap();
+            let open = Open::new(kind, token.to_owned(), &Device::default())?;
+            d.admit(&p, &open, None)
         };
-        d.visitors.insert(1, visitor(1, Kind::Files));
+        let file = connect(&mut d, Kind::Files)?;
+        assert_eq!(d.visitors[&file].row.rights, 0);
         assert!(!d.can_control(&p));
-        d.visitors.insert(2, visitor(2, Kind::Desktop));
+        let stream = connect(&mut d, Kind::Playback)?;
+        assert_eq!(d.visitors[&stream].row.rights, rights::ALL);
         assert!(d.can_control(&p));
-        d.visitors.insert(3, visitor(3, Kind::Playback));
+        assert!(connect(&mut d, Kind::Playback).is_err());
+        connect(&mut d, Kind::Files)?;
+        d.visitors.get_mut(&stream).unwrap().row.rights = rights::KEYBOARD;
         assert!(!d.can_control(&p));
-        d.visitors.remove(&2);
-        d.visitors.get_mut(&3).unwrap().row.rights = 0;
+        d.visitors.get_mut(&stream).unwrap().row.rights = rights::DISPLAY;
+        assert!(d.can_control(&p));
+        d.visitors.remove(&stream);
         assert!(!d.can_control(&p));
+        connect(&mut d, Kind::Playback)?;
+        Ok(())
+    }
+
+    fn playback(d: &mut Data, p: &Peer, grant: Option<&str>, output: Option<&str>) -> Result<u64> {
+        let ticket = d.grants.issue(p, Kind::Playback, Instant::now())?;
+        let mut open = Open::new(Kind::Playback, ticket, &Device::default())?;
+        open.extension = grant.map(str::to_owned);
+        d.admit(p, &open, output.map(str::to_owned))
+    }
+
+    #[test]
+    fn extensions_require_a_live_owner_a_grant_and_an_unused_output() -> Result<()> {
+        let (mut d, peer) = setup()?;
+        let second = token()?;
+        let third = token()?;
+        assert!(playback(&mut d, &peer, Some(&second), Some("screen2")).is_err());
+        let first = playback(&mut d, &peer, None, None)?;
+        assert!(d.occupied().is_err());
+        *d.visitors[&first].capture.gdi.lock().unwrap() = Some("SCREEN1".into());
+        assert!(!d.can_control(&Peer {
+            fingerprint: "C".repeat(64),
+            ..peer.clone()
+        }));
+        assert!(playback(&mut d, &peer, Some(&second), None).is_err());
+        assert!(playback(&mut d, &peer, Some(&second), Some("screen1")).is_err());
+        d.visitor(first, Some(rights::DISPLAY | rights::AUDIO));
+        let next = playback(&mut d, &peer, Some(&second), Some("screen2"))?;
+        assert_eq!(
+            d.visitors[&next].row.rights,
+            rights::DISPLAY | rights::AUDIO
+        );
+        assert!(playback(&mut d, &peer, Some(&second), Some("screen3")).is_err());
+        let last = playback(&mut d, &peer, Some(&third), Some("screen3"))?;
+        let mut occupied = d.occupied()?;
+        occupied.sort();
+        assert_eq!(occupied, ["SCREEN1", "screen2", "screen3"]);
+        d.freeze_outputs(true);
+        assert!(d.video().all(|v| v.capture.strict.load(Acquire)));
+        assert!(!d.finish_video(first).unwrap().1);
+        assert!(d.can_control(&peer));
+        assert!(!d.finish_video(next).unwrap().1);
+        assert!(d.finish_video(last).unwrap().1);
+        assert!(!d.can_control(&peer));
+        Ok(())
+    }
+
+    #[test]
+    fn incomplete_topology_pauses_only_the_affected_stream_and_revocation_is_immediate()
+    -> Result<()> {
+        let (mut d, peer) = setup()?;
+        let main = playback(&mut d, &peer, None, None)?;
+        *d.visitors[&main].capture.gdi.lock().unwrap() = Some("main".into());
+        let second = playback(&mut d, &peer, Some(&token()?), Some("second"))?;
+        let third = playback(&mut d, &peer, Some(&token()?), Some("third"))?;
+        let now = Instant::now();
+        let v = d.visitors.get_mut(&second).unwrap();
+        v.check_output(true, None, now);
+        assert!(v.capture.paused.load(Acquire) && !v.stop.load(Acquire));
+        assert!(d.occupied().is_err());
+        let v = d.visitors.get_mut(&second).unwrap();
+        v.check_output(true, Some("SECOND"), now + Duration::from_secs(1));
+        assert!(!v.capture.paused.load(Acquire) && !v.stop.load(Acquire));
+        v.check_output(true, None, now + Duration::from_secs(2));
+        assert!(!v.stop.load(Acquire));
+        v.check_output(true, None, now + Duration::from_secs(4));
+        assert!(v.stop.load(Acquire));
+        let v = d.visitors.get_mut(&third).unwrap();
+        v.check_output(false, None, now);
+        assert!(v.stop.load(Acquire));
+        assert!(!d.visitors[&main].stop.load(Acquire));
+        assert!(!d.visitors[&main].capture.paused.load(Acquire));
+        Ok(())
+    }
+
+    #[test]
+    fn ending_a_grant_cannot_stop_a_sibling_or_another_controllers_display() -> Result<()> {
+        let (mut d, owner) = setup()?;
+        let other = d.directory.find("10.77.84.4").unwrap().clone();
+        let main = playback(&mut d, &owner, None, None)?;
+        *d.visitors[&main].capture.gdi.lock().unwrap() = Some("main".into());
+        let grant = token()?;
+        assert!(playback(&mut d, &other, Some(&grant), Some("second")).is_err());
+        let second = playback(&mut d, &owner, Some(&grant), Some("second"))?;
+        let third = playback(&mut d, &owner, Some(&token()?), Some("third"))?;
+        let runtime = Shared {
+            state: Mutex::new(d),
+            display: Mutex::default(),
+            id: None,
+            stop: false.into(),
+            refresh: false.into(),
+            control_slots: 0.into(),
+            streams: 0.into(),
+        };
+        // The peer is registered and has an independent, valid ticket. An
+        // arbitrary extension token still cannot bind a secondary capture.
+        let ticket = runtime
+            .data()
+            .grants
+            .issue(&owner, Kind::Playback, Instant::now())?;
+        let mut open = Open::new(Kind::Playback, ticket, &Device::default())?;
+        open.extension = Some(token()?);
+        assert!(runtime.admit(&owner, &open).is_err());
+        runtime.control(&other, "super-end", &grant)?;
+        runtime.control(&owner, "super-end", &token()?)?;
+        assert!(runtime.data().video().all(|v| !v.stop.load(Acquire)));
+        runtime.control(&owner, "super-end", &grant)?;
+        assert!(runtime.data().visitors[&second].stop.load(Acquire));
+        runtime.finish(second, Kind::Playback);
+        let d = runtime.data();
+        assert!(d.can_control(&owner));
+        assert!(!d.visitors[&main].stop.load(Acquire));
+        assert!(!d.visitors[&third].stop.load(Acquire));
+        assert_eq!(
+            d.visitors[&main].capture.gdi.lock().unwrap().as_deref(),
+            Some("main")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn visitor_permission_changes_and_disconnect_apply_to_all_display_tabs() -> Result<()> {
+        let (mut d, peer) = setup()?;
+        let first = playback(&mut d, &peer, None, None)?;
+        *d.visitors[&first].capture.gdi.lock().unwrap() = Some("screen1".into());
+        let second = playback(&mut d, &peer, Some(&token()?), Some("screen2"))?;
+        let stopped = d.visitors[&second].stop.clone();
+        d.visitor(first, Some(rights::DISPLAY));
+        assert!(d.video().all(|v| v.row.rights == rights::DISPLAY));
+        d.visitor(first, Some(rights::AUDIO));
+        assert!(stopped.load(Acquire) && d.release_display);
+        assert_eq!(d.video().count(), 1);
+        assert!(playback(&mut d, &peer, Some(&token()?), Some("screen2")).is_err());
+        d.visitor(first, Some(rights::ALL));
+        playback(&mut d, &peer, Some(&token()?), Some("screen2"))?;
+        d.visitor(first, None);
+        assert_eq!(d.video().count(), 0);
         Ok(())
     }
 }

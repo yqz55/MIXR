@@ -6,8 +6,39 @@ use super::{
 use anyhow::{Context, Result, ensure};
 use mixr_core::Profile;
 use serde::Deserialize;
-use std::{fs, path::Path};
-fn read_pfx(blob: &[u8], fp: &str) -> Result<Identity> {
+use std::{
+    fs,
+    io::Read,
+    os::windows::fs::{MetadataExt, OpenOptionsExt},
+    path::Path,
+};
+use windows_sys::Win32::Storage::FileSystem::{
+    FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT,
+};
+
+/// Read a CurrentUser-protected device PFX without requiring a receipt.
+/// Authentication of this identity against the installation is the caller's job.
+pub fn read_legacy_device(path: &Path) -> Result<Identity> {
+    let mut file = fs::File::options()
+        .read(true)
+        .share_mode(1)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)?;
+    let meta = file.metadata()?;
+    ensure!(
+        meta.is_file()
+            && meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0
+            && (1..=65536).contains(&meta.len()),
+        "旧版设备证书文件无效"
+    );
+    let mut blob = vec![0; meta.len() as usize];
+    file.read_exact(&mut blob)?;
+    let pfx =
+        vault::protect(&blob, true, false).context("当前 Windows 用户无法解密旧版设备证书")?;
+    read_pfx(&pfx)
+}
+
+fn read_pfx(blob: &[u8]) -> Result<Identity> {
     use p12_keystore::{KeyStore, Pkcs12ImportPolicy};
     // The v1 writer stores one self-signed leaf and its PKCS#8 identity
     // in a PFX with no additional passphrase inside the DPAPI record.
@@ -18,12 +49,7 @@ fn read_pfx(blob: &[u8], fp: &str) -> Result<Identity> {
         store.entries_len() == 1 && pair.certs().len() == 1,
         "设备证书数量异常"
     );
-    let leaf = pair.certs()[0].as_der();
-    ensure!(
-        mixr_auth::digest(leaf).eq_ignore_ascii_case(fp),
-        "登记资料与设备证书不匹配"
-    );
-    Identity::from_der(leaf, pair.key().as_der())
+    Identity::from_der(pair.certs()[0].as_der(), pair.key().as_der())
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "PascalCase")]
@@ -48,10 +74,13 @@ fn migrate(old: &Path, new: &Path) -> Result<bool> {
         .registration
         .validate()
         .context("旧版登记记录无效")?;
-    let key = old.join("identity.v1");
-    ensure!(key.metadata()?.len() <= 65536, "设备身份过大");
-    let pfx = vault::protect(&fs::read(key)?, true, false)?;
-    let identity = read_pfx(&pfx, &receipt.fingerprint)?;
+    let identity = read_legacy_device(&old.join("identity.v1"))?;
+    ensure!(
+        identity
+            .fingerprint()
+            .eq_ignore_ascii_case(&receipt.fingerprint),
+        "登记资料与设备证书不匹配"
+    );
     let lease = Identity::read(&old.join("network-identity.v1"))?;
     let mut p = if old.join("profile.v1").try_exists()? {
         vault::load::<Profile>(&old.join("profile.v1"))?
@@ -96,7 +125,12 @@ mod tests {
         let d = tmp.path();
         assert!(!migrate(&d.join("old"), &d.join("new"))?);
         assert_eq!(fs::read_dir(d)?.count(), 0);
-        assert!(read_pfx(b"invalid", "").is_err());
+        assert!(read_pfx(b"invalid").is_err());
+        let path = d.join("identity.v1");
+        fs::write(&path, vec![0; 65537])?;
+        assert!(read_legacy_device(&path).is_err());
+        fs::write(&path, b"not DPAPI")?;
+        assert!(read_legacy_device(&path).is_err());
         Ok(())
     }
 }
@@ -121,6 +155,10 @@ fn import_dotnet_fixture() -> Result<()> {
                 &dir.join("identity.v1"),
                 &vault::protect(&ks.writer("").write()?, false, false)?,
             )?;
+            // The original installer retained keys but could roll back a receipt.
+            let recovered = read_legacy_device(&dir.join("identity.v1"))?;
+            assert_eq!(recovered.fingerprint(), id.fingerprint());
+            assert!(!dir.join("membership.v1").exists());
             vault::save(&dir.join("network-identity.v1"), &Identity::create()?)?;
             vault::save(
                 &dir.join("membership.v1"),

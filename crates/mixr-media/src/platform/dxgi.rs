@@ -1,13 +1,17 @@
-//! Session-local Desktop Duplication. The mapped texture never escapes the
-//! owner thread, even if display topology changes during an acquisition.
-use super::capture::Monitor;
+//! WGC and Desktop Duplication share the selected adapter, D3D11 readback
+//! and HDR conversion. A frame stays leased for the entire texture copy.
+use super::{
+    capture::{Monitor, monitor_handle},
+    codec::PADDING,
+    hdr, wgc,
+};
 use crate::invalid;
 use std::{io, slice};
 use windows::{
     Win32::{
         Foundation::HMODULE,
         Graphics::{
-            Direct3D::D3D_DRIVER_TYPE_UNKNOWN,
+            Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_UNKNOWN},
             Direct3D11::*,
             Dxgi::{Common::*, *},
         },
@@ -15,10 +19,17 @@ use windows::{
     core::Interface,
 };
 
-pub(super) struct Duplication {
+pub(super) struct GpuCapture {
+    source: Source,
+    readback: Readback,
+}
+enum Source {
+    GraphicsCapture(wgc::Session),
+    Duplication(IDXGIOutputDuplication),
+}
+struct Readback {
     device: ID3D11Device,
     context: ID3D11DeviceContext,
-    output: IDXGIOutputDuplication,
     staging: Option<ID3D11Texture2D>,
     source: (u32, u32),
     hdr: bool,
@@ -41,9 +52,8 @@ impl Drop for Mapping<'_> {
     }
 }
 
-impl Duplication {
-    pub fn open(monitor: &Monitor, hdr: bool) -> io::Result<Self> {
-        let source = (monitor.area.width, monitor.area.height);
+impl GpuCapture {
+    pub fn open(monitor: &Monitor, hdr: bool, allow_wgc: bool) -> io::Result<Self> {
         unsafe {
             let factory: IDXGIFactory1 = CreateDXGIFactory1().map_err(io::Error::other)?;
             for i in 0..64 {
@@ -64,28 +74,13 @@ impl Duplication {
                     {
                         continue;
                     }
-                    if desc.Rotation != DXGI_MODE_ROTATION_IDENTITY {
-                        return Err(io::Error::new(
-                            io::ErrorKind::Unsupported,
-                            "rotated display",
-                        ));
-                    }
-                    let (mut device, mut context) = (None, None);
-                    D3D11CreateDevice(
-                        &adapter,
-                        D3D_DRIVER_TYPE_UNKNOWN,
-                        HMODULE::default(),
-                        D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-                        None,
-                        D3D11_SDK_VERSION,
-                        Some(&mut device),
-                        None,
-                        Some(&mut context),
-                    )
-                    .map_err(io::Error::other)?;
-                    let device = device.ok_or_else(|| invalid("no D3D11 device"))?;
-                    let context = context.ok_or_else(|| invalid("no D3D11 context"))?;
-                    let output = if hdr {
+                    let readback = match Readback::new(Some(&adapter), monitor, hdr) {
+                        Ok(readback) => readback,
+                        Err(_) if allow_wgc && !hdr => return Self::indirect(monitor),
+                        Err(e) => return Err(e),
+                    };
+                    let device = &readback.device;
+                    let wide = if hdr {
                         let wide: IDXGIOutput6 = output.cast().map_err(io::Error::other)?;
                         if wide.GetDesc1().map_err(io::Error::other)?.ColorSpace
                             != DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020
@@ -95,48 +90,133 @@ impl Duplication {
                                 "HDR is disabled on this monitor",
                             ));
                         }
-                        wide.DuplicateOutput1(&device, 0, &[DXGI_FORMAT_R16G16B16A16_FLOAT])
+                        Some(wide)
                     } else {
-                        output
-                            .cast::<IDXGIOutput1>()
-                            .map_err(io::Error::other)?
-                            .DuplicateOutput(&device)
-                    }
-                    .map_err(io::Error::other)?;
+                        None
+                    };
+                    // A duplication surface can already include the driver's
+                    // software pointer. Prefer explicit exclusion on WGC.
+                    let backend = if allow_wgc
+                        && let Ok(session) = wgc::Session::open(device, desc.Monitor, monitor, hdr)
+                    {
+                        Source::GraphicsCapture(session)
+                    } else {
+                        // Only WGC returns a pre-rotated frame.
+                        if desc.Rotation != DXGI_MODE_ROTATION_IDENTITY {
+                            return Err(io::Error::new(
+                                io::ErrorKind::Unsupported,
+                                "rotated display",
+                            ));
+                        }
+                        let output = if let Some(wide) = wide {
+                            wide.DuplicateOutput1(device, 0, &[DXGI_FORMAT_R16G16B16A16_FLOAT])
+                        } else {
+                            output
+                                .cast::<IDXGIOutput1>()
+                                .map_err(io::Error::other)?
+                                .DuplicateOutput(device)
+                        }
+                        .map_err(io::Error::other)?;
+                        Source::Duplication(output)
+                    };
                     return Ok(Self {
-                        device,
-                        context,
-                        output,
-                        staging: None,
-                        source,
-                        hdr,
-                        pixels: vec![],
+                        source: backend,
+                        readback,
                     });
                 }
             }
+        }
+        if allow_wgc && !hdr {
+            return Self::indirect(monitor);
         }
         Err(io::Error::new(
             io::ErrorKind::NotFound,
             "DXGI monitor is unavailable",
         ))
     }
-    pub fn read(&mut self, width: u32, height: u32, repeat: bool) -> io::Result<Option<&[u8]>> {
+    // Some indirect displays lack their own DXGI output/adapter. Use the
+    // default adapter for readback only. Never substitute the primary screen.
+    fn indirect(monitor: &Monitor) -> io::Result<Self> {
+        let handle = monitor_handle(monitor)?;
+        let readback = Readback::new(None, monitor, false)?;
+        let session = wgc::Session::open(&readback.device, handle, monitor, false)?;
+        Ok(Self {
+            source: Source::GraphicsCapture(session),
+            readback,
+        })
+    }
+    pub fn using_wgc(&self) -> bool {
+        matches!(self.source, Source::GraphicsCapture(_))
+    }
+    pub fn read(&mut self, timeout_ms: u32, repeat: bool) -> io::Result<Option<&[u8]>> {
+        let fresh = match &mut self.source {
+            Source::GraphicsCapture(session) => {
+                if let Some(frame) = session.next()? {
+                    self.readback
+                        .copy(&frame.texture().map_err(io::Error::other)?)?;
+                    true
+                } else {
+                    false
+                }
+            }
+            Source::Duplication(output) => self.readback.duplicate(output, timeout_ms)?,
+        };
+        let pixels = &self.readback.pixels;
+        Ok((fresh || (repeat && !pixels.is_empty())).then_some(pixels.as_slice()))
+    }
+}
+impl Readback {
+    fn new(adapter: Option<&IDXGIAdapter>, monitor: &Monitor, hdr: bool) -> io::Result<Self> {
+        let driver = if adapter.is_some() {
+            D3D_DRIVER_TYPE_UNKNOWN
+        } else {
+            D3D_DRIVER_TYPE_HARDWARE
+        };
+        let (mut device, mut context) = (None, None);
+        unsafe {
+            D3D11CreateDevice(
+                adapter,
+                driver,
+                HMODULE::default(),
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                None,
+                D3D11_SDK_VERSION,
+                Some(&mut device),
+                None,
+                Some(&mut context),
+            )
+        }
+        .map_err(io::Error::other)?;
+        Ok(Self {
+            device: device.ok_or_else(|| invalid("no D3D11 device"))?,
+            context: context.ok_or_else(|| invalid("no D3D11 context"))?,
+            staging: None,
+            source: (monitor.area.width, monitor.area.height),
+            hdr,
+            pixels: vec![],
+        })
+    }
+    fn duplicate(&mut self, output: &IDXGIOutputDuplication, timeout_ms: u32) -> io::Result<bool> {
         unsafe {
             let mut resource = None;
             let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
-            if let Err(e) = self.output.AcquireNextFrame(0, &mut info, &mut resource) {
+            if let Err(e) = output.AcquireNextFrame(timeout_ms, &mut info, &mut resource) {
                 if e.code() == DXGI_ERROR_WAIT_TIMEOUT {
-                    return Ok(
-                        (repeat && !self.pixels.is_empty()).then_some(self.pixels.as_slice())
-                    );
+                    return Ok(false);
                 }
                 return Err(io::Error::other(e));
             }
-            let _lease = Acquisition(&self.output);
+            let _lease = Acquisition(output);
             let texture: ID3D11Texture2D = resource
                 .ok_or_else(|| invalid("missing desktop surface"))?
                 .cast()
                 .map_err(io::Error::other)?;
+            self.copy(&texture)?;
+            Ok(true)
+        }
+    }
+    fn copy(&mut self, texture: &ID3D11Texture2D) -> io::Result<()> {
+        unsafe {
             let mut desc = D3D11_TEXTURE2D_DESC::default();
             texture.GetDesc(&mut desc);
             let expected = if self.hdr {
@@ -160,7 +240,7 @@ impl Duplication {
                 .staging
                 .as_ref()
                 .ok_or_else(|| invalid("missing staging surface"))?;
-            self.context.CopyResource(staging, &texture);
+            self.context.CopyResource(staging, texture);
             let mut map = D3D11_MAPPED_SUBRESOURCE::default();
             self.context
                 .Map(staging, 0, D3D11_MAP_READ, 0, Some(&mut map))
@@ -168,28 +248,26 @@ impl Duplication {
             let _mapping = Mapping(&self.context, staging);
             let bytes = if self.hdr { 8 } else { 4 };
             let (iw, ih) = (desc.Width as usize, desc.Height as usize);
-            let (ow, oh) = (width as usize, height as usize);
             if map.pData.is_null() || (map.RowPitch as usize) < iw * bytes {
                 return Err(invalid("invalid desktop pitch"));
             }
-            self.pixels.resize(ow * oh * bytes, 0);
-            for (y, dst) in self.pixels.chunks_exact_mut(ow * bytes).enumerate() {
+            let bytes_used = iw * ih * 4;
+            self.pixels.resize(bytes_used + PADDING, 0);
+            for (y, dst) in self.pixels[..bytes_used]
+                .chunks_exact_mut(iw * 4)
+                .enumerate()
+            {
                 let src = slice::from_raw_parts(
-                    map.pData
-                        .cast::<u8>()
-                        .add(y * ih / oh * map.RowPitch as usize),
+                    map.pData.cast::<u8>().add(y * map.RowPitch as usize),
                     iw * bytes,
                 );
-                if iw == ow {
-                    dst.copy_from_slice(src);
+                if self.hdr {
+                    hdr::convert_row(src, dst);
                 } else {
-                    for (x, pixel) in dst.chunks_exact_mut(bytes).enumerate() {
-                        let start = x * iw / ow * bytes;
-                        pixel.copy_from_slice(&src[start..start + bytes]);
-                    }
+                    dst.copy_from_slice(src);
                 }
             }
-            Ok(Some(&self.pixels))
+            Ok(())
         }
     }
 }

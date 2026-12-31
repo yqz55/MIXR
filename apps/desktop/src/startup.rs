@@ -18,6 +18,77 @@ use windows_sys::{
     core::w,
 };
 
+pub(crate) fn window_corners(hwnd: windows_sys::Win32::Foundation::HWND, fullscreen: bool) -> i32 {
+    use windows_sys::Win32::Graphics::Dwm::*;
+    let preference = if fullscreen {
+        DWMWCP_DONOTROUND
+    } else {
+        DWMWCP_ROUND
+    };
+    unsafe {
+        DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_WINDOW_CORNER_PREFERENCE as u32,
+            std::ptr::from_ref(&preference).cast(),
+            size_of::<DWM_WINDOW_CORNER_PREFERENCE>() as u32,
+        )
+    }
+}
+
+// Keep MIXR's custom caption but let DWM draw the native border, corners
+// and drop shadow. Immediate child viewports don't expose their own HWND.
+fn native_frames(cc: &eframe::CreationContext<'_>) {
+    use wgpu::rwh::{HasWindowHandle, RawWindowHandle};
+    use windows_sys::Win32::{
+        Foundation::{HWND, LPARAM},
+        Graphics::Dwm::*,
+        System::Threading::GetCurrentThreadId,
+        UI::{
+            Controls::MARGINS,
+            WindowsAndMessaging::{EnumThreadWindows, GCW_ATOM, GetClassLongW},
+        },
+    };
+
+    unsafe extern "system" fn apply(hwnd: HWND, class: LPARAM) -> i32 {
+        unsafe {
+            if GetClassLongW(hwnd, GCW_ATOM) != class as u32 {
+                return 1;
+            }
+            // Opening another child must not round an existing fullscreen session.
+            let mut preference = DWMWCP_DEFAULT;
+            DwmGetWindowAttribute(
+                hwnd,
+                DWMWA_WINDOW_CORNER_PREFERENCE as u32,
+                std::ptr::from_mut(&mut preference).cast(),
+                size_of::<DWM_WINDOW_CORNER_PREFERENCE>() as u32,
+            );
+            if preference == DWMWCP_DEFAULT && window_corners(hwnd, false) < 0 {
+                // Before Windows 11 a one-pixel frame enables the system shadow.
+                let margins = MARGINS {
+                    cyBottomHeight: 1,
+                    ..Default::default()
+                };
+                DwmExtendFrameIntoClientArea(hwnd, &margins);
+            }
+        }
+        1
+    }
+
+    let Ok(RawWindowHandle::Win32(root)) = cc.window_handle().map(|h| h.as_raw()) else {
+        return;
+    };
+    let class = unsafe { GetClassLongW(root.hwnd.get() as HWND, GCW_ATOM) };
+    cc.egui_ctx.on_begin_pass(
+        "MIXR native frame",
+        Arc::new(move |ctx| {
+            // Only on creation, limited to winit windows on this UI thread.
+            if class != 0 && ctx.cumulative_pass_nr() == 0 {
+                unsafe { EnumThreadWindows(GetCurrentThreadId(), Some(apply), class as LPARAM) };
+            }
+        }),
+    );
+}
+
 fn server_or_remote() -> bool {
     // Same product-type test as Windows' IsWindowsServer version helper.
     let mut os = OSVERSIONINFOEXW {
@@ -98,6 +169,7 @@ pub fn run(
                 "MIXR",
                 options(viewport.clone(), backend),
                 Box::new(|cc| {
+                    native_frames(cc);
                     if let Some(state) = &cc.wgpu_render_state {
                         let info = state.adapter.get_info();
                         eprintln!("MIXR {backend:?} {:?} {}", info.device_type, info.name);

@@ -14,14 +14,19 @@ cargo run --locked -p mixr-installer -- --preview --server-preview
 | 模式 | 可指定的页面 |
 | --- | --- |
 | 桌面预览 | `devices`、`host`、`network`、`menu`、`visitors`、`dark`、`settings`、`empty`、`compact`、`quality` |
-| 会话和文件预览 | `session`、`screen`、`fullscreen`、`files`、`conflict`、`offline` |
+| 显示器标签、窄窗口、深色和分离窗口 | `displays`、`displays-compact`、`displays-dark`、`displays-detached` |
+| 全屏悬浮按钮和显示器切换 | `fullscreen-single`、`fullscreen`、`fullscreen-displays` |
+| 全屏控制中心、指针、画质 | `fullscreen-controls`、`fullscreen-pointer`、`fullscreen-quality` |
+| 会话和文件预览 | `session`、`screen`、`files`、`conflict`、`offline` |
 | 调试安装向导 | `--preview`，可选 `--server-preview`、`--english`、`--upgrade`、`--maintenance` 或 `--uninstall` |
 
 ## Windows 原生安装向导（0.5.2 起）
 
 [窗口及控件](../apps/installer/src/win.rs) 直接调用 Win32，显示使用系统主题。向导使用标准下拉框、输入框、复选框、进度条和系统字体，不创建 OpenGL 或 Direct3D 设备。单个顶层窗口容纳语言选择、路径、文件夹浏览、选项、许可确认、进度与完成页。Windows 管理员确认由系统负责。窗口主线程处理导航和重绘，[后台任务](../apps/installer/src/worker.rs) 负责预检与安装。
 
-调试预览仅使用模拟安装步骤。`--server-preview` 用于复核服务器默认选项，无法覆盖真实服务器的驱动、会话和组网环境。可用 [Windows 控件测试](../tools/test-wizard.ps1) 复核窗口句柄、目录往返、语言切换与选项保存。
+从 0.6.4 起，预检在选项页内进行，检查时可取消。缺失原设备证书时仍需单独确认新身份。向导将各项适用许可合并到安装摘要中，通过下拉列表跳转。只有点击「同意并安装」后才会出现安装进度条。完成页按实际结果提示是否需要重启或恢复 Windows 音频服务。
+
+调试预览仅使用模拟步骤。`--server-preview` 用于复核服务器默认选项，`--missing-identity`、`--reboot-required` 和 `--audio-unavailable` 分别模拟证书缺失、驱动要求重启和音频服务不可用。可用 [Windows 控件测试](../tools/test-wizard.ps1) 复核窗口句柄、目录往返、语言切换、许可跳转与单次安装进度。
 
 ## Windows 安装向导 V2 的历史画板（0.5.1）
 

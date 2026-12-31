@@ -1,8 +1,6 @@
-//! Per-session clipboard change tracking and cursor observations.
+//! Per-session clipboard change tracking and synchronization.
 //! Callers gate incoming writes and outgoing observations on session rights.
-mod cursor;
 use arboard::ImageData;
-pub use cursor::{Cursor, decode_cursor};
 use image::{
     ExtendedColorType, ImageEncoder, ImageFormat, ImageReader, Limits, codecs::png::PngEncoder,
 };

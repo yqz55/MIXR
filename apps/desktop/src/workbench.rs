@@ -265,9 +265,25 @@ impl Workbench {
     }
     fn visitors(&mut self, ui: &mut Ui, t: Theme, store: &mut Store, p: Pos2, w: f32) -> f32 {
         let mut y = p.y;
-        for v in &store.snapshot.visitors {
+        let columns = if w >= (if t.en { 775. } else { 610. }) {
+            5
+        } else {
+            3
+        };
+        for v in &mut store.snapshot.visitors {
             let open = self.expanded == Some(v.id);
-            let r = rect(p.x, y, w, if open { 104. } else { 62. });
+            let r = rect(
+                p.x,
+                y,
+                w,
+                if !open {
+                    62.
+                } else if columns == 5 {
+                    104.
+                } else {
+                    136.
+                },
+            );
             fill(ui, r, 10, t.shade(0xfff6e6, 0x3a2a19));
             let a = pos2(p.x + 30., y + 31.);
             t.icon(ui, "Monitor", a, 20., t.text);
@@ -281,8 +297,7 @@ impl Workbench {
             );
             mono(ui, a + vec2(32., 11.), &v.address, 13., t.muted);
             let kind = match v.kind {
-                Kind::Desktop => t.t("正在远程控制", "Remote control"),
-                Kind::Playback => t.t("正在游戏串流", "Streaming"),
+                Kind::Playback => t.t("正在串流桌面", "Streaming desktop"),
                 Kind::Files => t.t("正在传输文件", "File transfer"),
             };
             right(ui, pos2(r.right() - 258., a.y), kind, 13., t.text);
@@ -321,9 +336,11 @@ impl Workbench {
             }
             if open {
                 for (i, (flag, title)) in [
-                    (1, t.t("键盘与鼠标", "Keyboard & mouse")),
-                    (2, t.t("剪贴板", "Clipboard")),
-                    (4, t.t("声音", "Audio")),
+                    (rights::KEYBOARD, t.t("键盘与鼠标", "Keyboard & mouse")),
+                    (rights::CLIPBOARD, t.t("剪贴板", "Clipboard")),
+                    (rights::AUDIO, t.t("声音与麦克风", "Audio & mic")),
+                    (rights::GAMEPAD, t.t("手柄", "Gamepad")),
+                    (rights::DISPLAY, t.t("显示器管理", "Display control")),
                 ]
                 .into_iter()
                 .enumerate()
@@ -332,15 +349,26 @@ impl Workbench {
                         continue;
                     }
                     let mut on = v.rights & flag != 0;
-                    if ui
-                        .put(
-                            rect(p.x + 24. + i as f32 * (w - 48.) / 3., y + 62., 180., 32.),
-                            Checkbox::new(&mut on, title),
-                        )
-                        .changed()
-                    {
+                    let step = (w - 48.) / columns as f32;
+                    let grant = ui.put(
+                        rect(
+                            p.x + 24. + (i % columns) as f32 * step,
+                            y + 62. + (i / columns) as f32 * 32.,
+                            step,
+                            32.,
+                        ),
+                        Checkbox::new(&mut on, title),
+                    );
+                    if flag == rights::AUDIO {
+                        grant.clone().on_hover_text(t.t(
+                            "允许对方收听系统声音、调节或静音本机输出，并将对方的麦克风用作本机默认输入。",
+                            "Allow the visitor to hear system audio, adjust or mute this PC's output and use their microphone as this PC's default input.",
+                        ));
+                    }
+                    if grant.changed() {
+                        v.rights ^= flag;
                         if let Some(rt) = &store.runtime {
-                            rt.visitor(v.id, Some(v.rights ^ flag));
+                            rt.visitor(v.id, Some(v.rights));
                         }
                     }
                 }
@@ -714,7 +742,7 @@ impl Workbench {
             );
         }
         if connect.clicked() && ready {
-            self.open(s, d.clone(), Kind::Desktop);
+            self.open(s, d.clone(), Kind::Playback);
         }
     }
     fn host(&mut self, ui: &mut Ui, t: Theme, s: &mut Store, p: Pos2, w: f32) -> f32 {
@@ -818,8 +846,8 @@ impl Workbench {
                 )
             } else {
                 t.t(
-                    "已授权的设备可以远程控制、传输文件和串流游戏。",
-                    "Authorized PCs can control this desktop, transfer files and stream games.",
+                    "已授权的设备可以串流桌面和传输文件。",
+                    "Authorized PCs can stream this desktop and transfer files.",
                 )
             },
             13.,
@@ -850,8 +878,8 @@ impl Workbench {
         let r = rect(p.x, p.y + 375., w, 232.);
         panel(ui, r, 13, t.paper, t.line);
         for (i, (glyph, name)) in [
-            ("ScreenShare", t.t("远控与文件", "Remote access & files")),
-            ("Gamepad2", t.t("游戏串流", "Game streaming")),
+            ("ScreenShare", t.t("桌面串流", "Desktop streaming")),
+            ("Folder", t.t("文件传输", "File transfer")),
             ("LockKeyhole", t.t("离开后锁屏", "Lock on disconnect")),
         ]
         .into_iter()
@@ -888,26 +916,12 @@ impl Workbench {
                     q + vec2(18., 0.),
                     if !running {
                         t.t("未启用", "Inactive")
-                    } else if i == 0 {
-                        t.t("就绪", "Ready")
                     } else {
-                        t.t("运行中", "Running")
+                        t.t("就绪", "Ready")
                     },
                     13.,
                     if running { t.green } else { t.hint },
                 );
-                if i == 1 {
-                    let bw = if t.en { 156. } else { 131. };
-                    if t.button(
-                        ui,
-                        rect(r.right() - 23. - bw, p.y - 17., bw, 34.),
-                        "Plus",
-                        t.t("登记本机游戏", "Register game"),
-                        false,
-                    ) {
-                        self.dialog = Some(Dialog::Game(String::new(), String::new()));
-                    }
-                }
             }
         }
         607.
@@ -980,8 +994,40 @@ impl Workbench {
                 ..s.snapshot.profile.clone()
             });
         }
-        label(ui, p + vec2(0., 322.), t.t("关于", "About"), 15., t.ink);
-        let r = rect(p.x, p.y + 348., w, 104.);
+        label(ui, p + vec2(0., 322.), t.t("声音", "Sound"), 15., t.ink);
+        let r = rect(p.x, p.y + 348., w, 106.);
+        panel(ui, r, 13, t.paper, t.line);
+        let mic = r.left_center() + vec2(33., -24.);
+        t.icon(ui, "Mic", mic, 20., t.muted);
+        label(
+            ui,
+            mic + vec2(26., 0.),
+            t.t("Mixr 虚拟设备", "Mixr Virtual Device"),
+            15.,
+            t.ink,
+        );
+        label(
+            ui,
+            mic + vec2(26., 25.),
+            t.t(
+                "麦克风转发默认关闭。开启后自动切换本机默认输入，停止后恢复。",
+                "Mic forwarding is off by default. It temporarily switches this PC's default input.",
+            ),
+            13.,
+            t.muted,
+        );
+        label(
+            ui,
+            mic + vec2(26., 46.),
+            t.t(
+                "VB-CABLE 由 VB-Audio 提供 · www.vb-cable.com · 捐赠软件，欢迎捐赠",
+                "VB-CABLE by VB-Audio · www.vb-cable.com · Donationware. Donations welcome.",
+            ),
+            12.,
+            t.muted,
+        );
+        label(ui, p + vec2(0., 499.), t.t("关于", "About"), 15., t.ink);
+        let r = rect(p.x, p.y + 525., w, 104.);
         panel(ui, r, 13, t.panel, t.line);
         t.logo(ui, r.left_center() + vec2(74., 0.), false);
         label(
@@ -1000,7 +1046,7 @@ impl Workbench {
         ) {
             self.dialog = Some(Dialog::About);
         }
-        452.
+        629.
     }
 }
 fn section(ui: &Ui, p: Pos2, t: Theme, name: &str, n: usize) {

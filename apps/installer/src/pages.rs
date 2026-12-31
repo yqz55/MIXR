@@ -1,12 +1,85 @@
 use super::*;
+
+const BACKUPS: &str = r"%ProgramData%\MIXR-System\Backups";
+
+fn audio_notice(audio: AudioSetup, english: bool) -> Option<&'static str> {
+    let t = |zh: &'static str, en: &'static str| tr(english, zh, en);
+    Some(match (audio.reboot_required, audio.audio_unavailable) {
+        (true, true) => t(
+            "Windows 音频服务不可用。请恢复服务并重启电脑，再使用 Mixr 虚拟设备。",
+            "Windows Audio is unavailable. Restore the service and restart this PC to use Mixr Virtual Device.",
+        ),
+        (false, true) => t(
+            "Windows 音频服务不可用。请恢复服务后再使用 Mixr 虚拟设备。",
+            "Windows Audio is unavailable. Restore the service to use Mixr Virtual Device.",
+        ),
+        (true, false) if audio.defaults_warning => t(
+            "请重启电脑启用 Mixr 虚拟设备。未能确保恢复原设置，请检查 Windows 默认输入和输出。",
+            "Restart this PC to enable Mixr Virtual Device. Check your default input and output in Windows Sound settings.",
+        ),
+        (false, false) if audio.defaults_warning => t(
+            "未能确认原音频设备已恢复。请检查 Windows 声音设置中的默认输入和输出。",
+            "Setup could not verify audio restoration. Check your default input and output in Windows Sound settings.",
+        ),
+        (true, false) if audio.names_pending => t(
+            "请重启电脑启用 Mixr 虚拟设备。MIXR 下次启动时会重试设置设备名称。",
+            "Restart this PC to enable Mixr Virtual Device. MIXR will retry naming the devices at launch.",
+        ),
+        (true, false) => t(
+            "请在方便时重启电脑，让 Mixr 虚拟设备生效。",
+            "Restart this PC when convenient to finish enabling Mixr Virtual Device.",
+        ),
+        (false, false) if audio.names_pending => t(
+            "Mixr 虚拟设备可能仍显示原厂名称。MIXR 下次启动时会重试设置设备名称。",
+            "Mixr Virtual Device may still show the original name. MIXR will retry naming the devices at launch.",
+        ),
+        (false, false) => return None,
+    })
+}
+
+#[test]
+fn audio_warnings_keep_the_requested_language_and_restart_instructions() {
+    for en in [false, true] {
+        let mut audio = AudioSetup::default();
+        assert_eq!(audio_notice(audio, en), None);
+        audio.names_pending = true;
+        for restart in [true, false] {
+            audio.reboot_required = restart;
+            audio.defaults_warning = false;
+            let naming = audio_notice(audio, en).unwrap();
+            assert!(naming.contains(tr(en, "重试", "retry")));
+            assert_eq!(naming.contains(tr(en, "重启电脑", "Restart")), restart);
+            audio.defaults_warning = true;
+            let defaults = audio_notice(audio, en).unwrap();
+            assert!(defaults.contains(tr(en, "默认输入和输出", "default input and output")));
+            assert_eq!(defaults.contains(tr(en, "重启电脑", "Restart")), restart);
+        }
+        audio.audio_unavailable = true;
+        assert!(audio_notice(audio, en).unwrap().contains(tr(
+            en,
+            "恢复服务",
+            "Restore the service"
+        )));
+    }
+}
+
+impl Options {
+    fn registering_new_device(&self) -> bool {
+        self.enrollment
+            .is_some_and(|plan| plan.unconfirmed().requires_confirmation())
+    }
+}
 impl Wizard {
     pub fn focus(&self) {
         let focus = match self.page {
             Page::Language => LANG,
             Page::Destination if !self.locked => DEST,
             Page::Options => NAME,
+            Page::ConfirmEnrollment(_) => NEW_DEVICE,
+            Page::Review => SUMMARY,
             Page::Folders => FOLDERS,
             Page::Maintain => RESTART,
+            Page::Working(Job::Check) => CANCEL,
             Page::Working(_) => REPORT,
             Page::Remove | Page::Confirm(_) => CANCEL,
             Page::Failure(_) => BACK,
@@ -17,12 +90,45 @@ impl Wizard {
             self.ui.send(focus, EM_SETSEL, 0, -1);
         }
     }
-    fn summary(&self) -> String {
+    fn review(&self) {
         let o = &self.options;
         let t = |zh: &str, en: &str| tr(o.english, zh, en).to_owned();
         let enabled = |v| if v { t("是", "Yes") } else { t("否", "No") };
         let mut lines = vec![
             format!("MIXR {VERSION}   (Windows x64)"),
+            t(
+                "安装时将自动关闭 MIXR，当前会话和文件传输会中断。请先保存工作。",
+                "Save your work first. Setup closes MIXR and interrupts sessions and file transfers.",
+            ),
+            t(
+                "向导会复用已有的 VB-CABLE。若未安装，将自动安装并启用 VB-CABLE，显示为「Mixr 虚拟设备」。可能需要重启电脑。",
+                "Setup reuses an existing VB-CABLE or installs and enables it as Mixr Virtual Device. A restart may be needed.",
+            ),
+            t(
+                "只有你在会话中主动开启转发时，MIXR 才会采集并转发本机麦克风。",
+                "MIXR captures your microphone only when you enable forwarding in a session.",
+            ),
+            t(
+                "转发期间会临时切换被控端的默认输入。选择「仅在主控端播放」会临时静音被控端的默认输出。",
+                "Forwarding temporarily switches the host's default input. Listening only on the controller temporarily mutes the host's default output.",
+            ),
+        ];
+        if o.display {
+            lines.push(t(
+                "超级屏使用 Amyuni 虚拟显示驱动，许可包含广告条款。",
+                "Super Screen uses the Amyuni display driver. Its license allows ads.",
+            ));
+        }
+        if o.registering_new_device() {
+            lines.extend([
+                t("作为新设备登记","Register as a new device"),
+                t("安装前将备份现有资料。原设备会保留在名册中，新设备的私网 IP 可能不同。",
+                  "Existing data will be backed up. The old device stays on the roster. The new device may get a different private IP."),
+                BACKUPS.to_owned(),
+            ]);
+        }
+        lines.extend([
+            String::new(),
             format!("{}    {}", t("安装位置", "Destination"), o.path),
             format!("{}    {}", t("设备名称", "Device name"), o.name),
             format!(
@@ -49,20 +155,104 @@ impl Wizard {
                 "允许来访时，已授权的电脑可远程控制本机、传输文件和串流游戏。",
                 "When incoming access is enabled, authorized devices can control this PC, transfer files and stream games.",
             ),
-        ];
+        ]);
+        // Keep all terms in one scrollable document. Native edits index UTF-16
+        // characters, so a section jump also works with non-ASCII device names.
+        let ui = &self.ui;
+        let mut text = String::new();
+        ui.send(SECTION, CB_RESETCONTENT, 0, 0);
+        let mut section = |label: &str, contents: &str| {
+            let index = ui.add_string(SECTION, CB_ADDSTRING, label);
+            ui.send(
+                SECTION,
+                CB_SETITEMDATA,
+                index as usize,
+                text.encode_utf16().count() as isize,
+            );
+            for line in contents.lines() {
+                text.push_str(line);
+                text.push_str("\r\n");
+            }
+            text.push_str("\r\n");
+        };
+        section(
+            &t(
+                "安装摘要与重要提示",
+                "Setup summary and important information",
+            ),
+            &lines.join("\n"),
+        );
+        lines.clear();
+        lines.extend([
+            t(
+                "Mixr 虚拟设备所用的 VB-CABLE 驱动许可",
+                "VB-CABLE driver license for Mixr Virtual Device",
+            ),
+            t(
+                "VB-CABLE 由 VB-Audio 提供，属于捐赠软件，欢迎捐赠。www.vb-cable.com",
+                "VB-CABLE by VB-Audio is donationware. Donations welcome. www.vb-cable.com",
+            ),
+            t(
+                "专业用途请参阅 https://vb-audio.com/Services/licensing.htm",
+                "For professional use, see https://vb-audio.com/Services/licensing.htm",
+            ),
+        ]);
+        lines.push(mixr_setup::cable_license());
+        section(&lines[0], &lines.join("\n"));
         if o.display {
-            lines.push(String::new());
-            lines.push(t("超级屏将安装 Amyuni 虚拟显示驱动及按需服务。厂商仅注明支持 Windows 10，许可包含广告条款。以下为驱动附带的英文许可。","Super Screen installs the Amyuni virtual display driver and an on-demand service. The vendor lists Windows 10 support only. The license includes advertising terms."));
-            lines.extend(
-                include_str!("../../../licenses/Amyuni.txt")
-                    .lines()
-                    .map(str::to_owned),
+            section(
+                &t(
+                    "Amyuni 虚拟显示驱动许可",
+                    "Amyuni virtual display driver license",
+                ),
+                &format!(
+                    "{}\n{}",
+                    t(
+                        "超级屏将安装 Amyuni 虚拟显示驱动及按需服务。厂商仅注明支持 Windows 10，许可包含广告条款。",
+                        "Super Screen installs the Amyuni virtual display driver and an on-demand service. The vendor lists Windows 10 support only. The license includes advertising terms."
+                    ),
+                    include_str!("../../../licenses/Amyuni.txt")
+                ),
             );
         }
-        lines.join("\r\n")
+        section(
+            &t("Wintun 网络驱动许可", "Wintun network driver license"),
+            concat!(
+                "Wintun\n",
+                include_str!("../../../network/drivers/wintun/LICENSE.txt")
+            ),
+        );
+        section(
+            "MIXR (AGPL-3.0-only)",
+            concat!(
+                "MIXR (AGPL-3.0-only)\n",
+                include_str!("../../../licenses/AGPL-3.0.txt")
+            ),
+        );
+        ui.text(SUMMARY, &text);
+        ui.send(SECTION, CB_SETCURSEL, 0, 0);
+        self.jump_to_section();
+    }
+    pub fn jump_to_section(&self) {
+        let ui = &self.ui;
+        let index = ui.send(SECTION, CB_GETCURSEL, 0, 0);
+        let pos = ui.send(SECTION, CB_GETITEMDATA, index as usize, 0);
+        if pos >= 0 {
+            ui.send(SUMMARY, EM_SETSEL, pos as usize, pos);
+            let line = ui.send(SUMMARY, EM_LINEFROMCHAR, pos as usize, 0);
+            let first = ui.send(SUMMARY, EM_GETFIRSTVISIBLELINE, 0, 0);
+            ui.send(SUMMARY, EM_LINESCROLL, 0, line - first);
+        }
     }
     pub fn show(&mut self, page: Page) {
         self.page = page;
+        if page == Page::Options {
+            self.options.info = None;
+        }
+        if matches!(page, Page::Options | Page::ConfirmEnrollment(_)) {
+            self.options.enrollment = None;
+            self.ui.check(NEW_DEVICE, false);
+        }
         let en = self.options.english;
         self.ui.language(en);
         let ui = &self.ui;
@@ -80,6 +270,7 @@ impl Wizard {
                 Page::Destination
                     | Page::Folders
                     | Page::Options
+                    | Page::ConfirmEnrollment(_)
                     | Page::Review
                     | Page::Confirm(_)
                     | Page::Failure(_)
@@ -104,7 +295,7 @@ impl Wizard {
                         ui.enable(NEXT,false);
                         format!("{} {v}   {}",t("已安装更高版本","A newer version is installed"),t("请使用相同或更高版本的安装包。","Use the same or a newer installer."))
                     },
-                    Some(v)=>format!("{} MIXR {v}\r\n{}",t("当前版本","Installed version"),t("请先退出正在运行的 MIXR。安装向导将保留本机身份和个人设置。","Quit MIXR before continuing. Your device identity and settings will be kept.")),
+                    Some(v)=>format!("{} MIXR {v}\r\n{}",t("当前版本","Installed version"),t("确认安装后，向导将自动关闭 MIXR。请先保存工作，等待文件传输完成。","Setup will close MIXR after you confirm. Save your work and let file transfers finish first.")),
                     None=>t("本向导将帮助你在这台电脑上安装 MIXR。\r\n安装过程中需要联网，以便将这台电脑加入你的私人网络。","This wizard will install MIXR on this computer.\r\nAn internet connection is required to join your private network.").into()
                 };
                 ui.text(INTRO, &info);
@@ -158,7 +349,8 @@ impl Wizard {
                 ui.text(SELECT, t("使用当前目录(&S)", "&Use current folder"));
                 ui.text(NEXT, t("打开(&O)", "&Open"));
             }
-            Page::Options => {
+            Page::Options | Page::Working(Job::Check) => {
+                let checking = page == Page::Working(Job::Check);
                 ui.page(&[INFO, NAME, SHORTCUT, ACCESS, DISPLAY, TIP], true);
                 header(
                     t("选择安装选项", "Choose setup options"),
@@ -190,59 +382,77 @@ impl Wizard {
                 ui.check(SHORTCUT, self.options.shortcut);
                 ui.check(ACCESS, self.options.access);
                 ui.check(DISPLAY, self.options.display);
-                ui.enable(DISPLAY, !self.revoked && self.platform.local_display);
-                ui.text(TIP,if self.revoked{t("本机的超级屏许可已撤销，本次安装会保留该设置。","Super Screen permission was revoked on this PC and will stay revoked.")}
+                for id in [NAME, SHORTCUT, ACCESS, NEXT] {
+                    ui.enable(id, !checking);
+                }
+                ui.enable(
+                    DISPLAY,
+                    !checking && !self.revoked && self.platform.local_display,
+                );
+                ui.text(TIP,if checking{t("正在检查设备身份、安装文件和可用空间。检查后可阅读许可并确认安装。","Checking device identity, setup files and disk space. You can then review the licenses and confirm installation.")}
+                    else if self.revoked{t("本机的超级屏许可已撤销，本次安装会保留该设置。","Super Screen permission was revoked on this PC and will stay revoked.")}
                     else if !self.platform.local_display{t("当前会话无法授权显示组件。继续安装会跳过或移除显示服务。如需保留，请从本机控制台安装。","Setup skips or removes the display service in this session. Use the local console to keep it.")}
                     else if self.platform.server{t("虚拟显示驱动尚未在 Windows Server 上验证，建议保持关闭。","The virtual display driver is unverified on Windows Server. We recommend leaving it off. Networking works without it.")}
                     else{t("超级屏可在远程会话中临时创建虚拟显示器。下一步将显示安装说明。","Super Screen can create a temporary virtual monitor for a remote session. You can review the details before installing.")});
             }
-            Page::Review => {
-                ui.page(&[SUMMARY], true);
+            Page::ConfirmEnrollment(_) => {
+                ui.page(&[INTRO, NOTICE, NEW_DEVICE, TIP], true);
                 header(
-                    t("准备安装 MIXR", "Ready to install MIXR"),
-                    if self.options.display {
-                        t(
-                            "请核对设置，向下滚动阅读驱动许可后单击“同意并安装”。",
-                            "Review the settings and scroll down to read the driver license.",
-                        )
-                    } else {
-                        t(
-                            "请核对以下设置，确认后单击“安装”。",
-                            "Review your choices, then click Install.",
-                        )
-                    },
+                    t("确认设备身份", "Confirm device identity"),
+                    t(
+                        "未找到原设备证书，请选择是否使用个人授权重新登记。",
+                        "An existing MIXR service was found without its device certificate.",
+                    ),
                 );
-                ui.text(SUMMARY, &self.summary());
-                ui.send(SUMMARY, EM_SETSEL, 0, 0);
+                ui.text(INTRO,t(
+                    "如需保留原设备身份，请取消安装，用原 Windows 账户恢复设备证书后再试。取消不会更改现有服务。",
+                    "To keep this identity, cancel setup and restore the MIXR certificate under the original Windows account. Cancelling leaves the service unchanged."
+                ));
+                ui.text(NOTICE,t(
+                    "新设备的私网 IP 可能改变。原设备会保留在名册中。",
+                    "Your personal installer can register a new identity. The private IP may change and the old device will stay on the roster."
+                ));
                 ui.text(
-                    NEXT,
+                    NEW_DEVICE,
+                    t("作为新设备登记(&R)", "&Register as a new device"),
+                );
+                ui.text(
+                    TIP,
+                    &format!(
+                        "{}\r\n{BACKUPS}",
+                        t(
+                            "确认安装后，向导将先把现有资料备份到以下目录。",
+                            "After you confirm installation, setup will first save a backup in"
+                        )
+                    ),
+                );
+                ui.enable(NEXT, false);
+            }
+            Page::Review => {
+                ui.page(&[SECTION, SUMMARY], true);
+                header(
+                    t("核对安装设置与许可", "Review setup and licenses"),
                     if self.options.display {
-                        t("同意并安装(&I)", "&Accept && install")
+                        "MIXR (AGPL-3.0-only)   ·   VB-CABLE   ·   Amyuni   ·   Wintun"
                     } else {
-                        t("安装(&I)", "&Install")
+                        "MIXR (AGPL-3.0-only)   ·   VB-CABLE   ·   Wintun"
                     },
                 );
+                self.review();
+                ui.text(NEXT, t("同意并安装(&I)", "&Accept && install"));
             }
             Page::Working(job) => {
-                ui.page(&[INFO, BAR, REPORT], job == Job::Check);
+                ui.page(&[INFO, BAR, REPORT], false);
                 header(
                     match job {
-                        Job::Check => t("正在检查安装条件", "Checking your PC"),
                         Job::Install => t("正在安装 MIXR", "Installing MIXR"),
                         Job::Uninstall => t("正在卸载 MIXR", "Removing MIXR"),
                         _ => t("正在维护 MIXR", "Maintaining MIXR"),
                     },
-                    if job == Job::Check {
-                        t(
-                            "正在验证安装文件和本机环境。",
-                            "Verifying setup files and system settings.",
-                        )
-                    } else {
-                        t(
-                            "请稍候，操作完成前请勿关闭电脑。",
-                            "Please wait. Keep this computer on until setup finishes.",
-                        )
-                    },
+                    t(
+                        "请稍候，操作完成前请勿关闭电脑。",
+                        "Please wait. Keep this computer on until setup finishes.",
+                    ),
                 );
                 ui.text(INFO, t("正在准备…", "Preparing…"));
                 ui.text(REPORT, "");
@@ -292,12 +502,31 @@ impl Wizard {
                         )
                     };
                     ui.text(INTRO, &format!("{text}\r\n{}", self.options.path));
+                    if let Some(notice) = audio_notice(self.audio, en) {
+                        ui.visible(NOTICE, true);
+                        ui.text(NOTICE, notice);
+                    }
                     ui.visible(LAUNCH, true);
                     ui.text(
                         LAUNCH,
                         t("完成后启动 MIXR(&L)", "&Launch MIXR when setup closes"),
                     );
                     ui.check(LAUNCH, true);
+                    if self.options.registering_new_device() {
+                        ui.visible(HELP, true);
+                        let label = if self.preview {
+                            t(
+                                "预览中的备份目录（未写入文件）",
+                                "Backup folder in preview (no files written)",
+                            )
+                        } else {
+                            t(
+                                "已作为新设备登记。原有资料的备份目录",
+                                "Registered as a new device. Existing data was backed up to",
+                            )
+                        };
+                        ui.text(HELP, &format!("{label}\r\n{BACKUPS}"));
+                    }
                 } else {
                     ui.text(
                         INTRO,
@@ -362,12 +591,22 @@ impl Wizard {
                     t("继续前请先保存工作。", "Save your work before continuing."),
                 );
                 ui.text(INTRO,match page{
-                    Page::Remove=>t("请先退出 MIXR。本次操作将移除程序和服务，保留个人设置与设备身份。","Quit MIXR first. This removes the app and services, keeping your settings and identity."),
+                    Page::Remove=>t("向导将自动关闭 MIXR，中断当前会话和文件传输。卸载会移除程序和服务，保留个人设置与设备身份。","Setup will close MIXR, interrupt sessions and file transfers and remove the app and services. Your settings and identity will be kept."),
                     Page::Confirm(Job::Restart)=>t("重启组网服务将暂时中断连接。","Restarting the network service briefly interrupts connections."),
                     Page::Confirm(Job::Revoke)=>t("撤销超级屏许可后，升级不会自动恢复该许可。","Once revoked, Super Screen access will not be restored by updates."),
                     _=>t("将移除旧版虚拟显示器并撤销超级屏许可。请确认可以使用实体显示器。","This removes the legacy virtual display and revokes Super Screen access. Make sure a physical monitor is available.")
                 });
-                ui.text(HELP, "");
+                ui.text(
+                    HELP,
+                    if remove {
+                        t(
+                            "卸载会保留共享的 VB-CABLE 驱动，并尝试恢复由 MIXR 设置的设备名称。",
+                            "Setup keeps the shared VB-CABLE driver and tries to restore any device names changed by MIXR.",
+                        )
+                    } else {
+                        ""
+                    },
+                );
                 ui.text(
                     NEXT,
                     if remove {

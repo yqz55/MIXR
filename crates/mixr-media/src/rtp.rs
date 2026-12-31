@@ -173,10 +173,72 @@ impl Pending {
     }
 }
 
+/// Loss on the video socket, before FEC. Count every authenticated data or
+/// parity datagram once, including late parity for an already decoded frame.
+/// Keep a bounded reorder history and let the last interval settle for one
+/// more sample. A sequence gap must not drive a proportional allocation.
+struct PacketStats {
+    seen: [(u64, u64); 128],
+    start: u64,
+    split: u64,
+    end: u64,
+    previous: u64,
+    current: u64,
+}
+impl Default for PacketStats {
+    fn default() -> Self {
+        Self {
+            seen: [(0, 0); 128],
+            start: 0,
+            split: 0,
+            end: 0,
+            previous: 0,
+            current: 0,
+        }
+    }
+}
+impl PacketStats {
+    fn observe(&mut self, seq: u64) {
+        if seq < self.start || seq == u64::MAX {
+            return;
+        }
+        let block = seq / 64;
+        let (tag, bits) = &mut self.seen[block as usize % 128];
+        if *tag > block {
+            return;
+        }
+        if *tag != block {
+            *tag = block;
+            *bits = 0;
+        }
+        let bit = 1u64 << (seq % 64);
+        if *bits & bit != 0 {
+            return;
+        }
+        *bits |= bit;
+        self.end = self.end.max(seq + 1);
+        if seq < self.split {
+            self.previous += 1;
+        } else {
+            self.current += 1;
+        }
+    }
+
+    fn sample(&mut self) -> Option<f64> {
+        let sent = self.split - self.start;
+        let lost = sent - self.previous;
+        self.start = self.split;
+        self.split = self.end;
+        self.previous = std::mem::take(&mut self.current);
+        (sent > 0).then(|| lost as f64 / sent as f64)
+    }
+}
+
 /// At most four in-flight pictures. Gaps expire within 100 ms and cause
 /// a request for an independently decodable frame on the reliable channel.
 pub struct Reassembler {
     cipher: Aes256Gcm,
+    packets: PacketStats,
     pending: BTreeMap<u32, Pending>,
     next: u32,
     need_key: bool,
@@ -186,11 +248,15 @@ impl Reassembler {
     pub fn new(key: &[u8; 32]) -> Self {
         Self {
             cipher: Aes256Gcm::new(key.into()),
+            packets: PacketStats::default(),
             pending: BTreeMap::new(),
             next: 1,
             need_key: true,
             request: false,
         }
+    }
+    pub(crate) fn sample_loss(&mut self) -> Option<f64> {
+        self.packets.sample()
     }
     pub fn feed(&mut self, packet: &[u8]) -> bool {
         if packet.len() != BYTES || packet[11] != b'V' {
@@ -218,7 +284,7 @@ impl Reassembler {
         let rows = fec >> 22;
         let row = (fec >> 12) & 1023;
         if packet[12..16] != body[20..24]
-            || id < self.next
+            || id == 0
             || id > i32::MAX as u32
             || body[0] != 0x90
             || !descriptor_valid(desc)
@@ -229,6 +295,11 @@ impl Reassembler {
             || fec & 4095 != 20 << 4
             || row >= rows + parity(rows)
         {
+            return false;
+        }
+        self.packets
+            .observe(u64::from_le_bytes(packet[..8].try_into().unwrap()));
+        if id < self.next {
             return false;
         }
         if self.need_key && desc & KEY == 0 {
@@ -305,6 +376,50 @@ mod tests {
             (0..size).map(|i| (i * 97) as u8).collect(),
         )
     }
+    #[test]
+    fn packet_stats_defer_late_packets_and_bound_reorder_history() {
+        let mut s = PacketStats::default();
+        for seq in [0, 3, 3, 1, 5] {
+            s.observe(seq);
+        }
+        assert_eq!(s.sample(), None);
+        for seq in [6, 7, 7, 8, 2, 1] {
+            s.observe(seq);
+        }
+        assert_eq!(s.sample(), Some(1. / 6.));
+        s.observe(4); // Already reported as missing, not part of the next sample.
+        assert_eq!(s.sample(), Some(0.));
+        assert_eq!(s.sample(), None);
+
+        let mut s = PacketStats::default();
+        for seq in 0..100_000 {
+            s.observe(seq);
+        }
+        s.observe(1);
+        s.observe(u64::MAX);
+        assert_eq!(s.sample(), None);
+        assert_eq!(s.sample(), Some(0.));
+    }
+
+    #[test]
+    fn loss_counts_parity_but_not_corrupt_packets_or_duplicates() {
+        let (mut tx, mut rx) = (Packetizer::new(&[7; 32]), Reassembler::new(&[7; 32]));
+        let frame = video(19, true);
+        let first = tx.split(&frame, 0).unwrap();
+        let second = tx.split(&frame, 1).unwrap();
+        let mut broken = first[0];
+        broken[BYTES - 1] ^= 1;
+        assert!(!rx.feed(&broken));
+        assert!(rx.feed(&first[1]));
+        assert_eq!(rx.pop().unwrap(), Some(frame.clone()));
+        assert!(rx.feed(&second[0]));
+        assert_eq!(rx.pop().unwrap(), Some(frame));
+        assert!(!rx.feed(&second[1]));
+        assert!(!rx.feed(&second[1]));
+        assert_eq!(rx.sample_loss(), None);
+        assert_eq!(rx.sample_loss(), Some(0.25));
+    }
+
     #[test]
     fn reference_packet_layout() {
         // MIXR 0.5 reference media module 7D3FEEF5...98EDC0. The first data

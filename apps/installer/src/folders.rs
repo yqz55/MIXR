@@ -178,7 +178,7 @@ impl Folders {
                 FOLDERS,
                 LB_ADDSTRING,
                 &dir.file_name().unwrap_or(dir.as_os_str()).to_string_lossy(),
-            )
+            );
         }
         ui.send(FOLDERS, LB_SETCURSEL, 0, 0);
         ui.send(FOLDERS, LB_SETHORIZONTALEXTENT, 2200, 0);

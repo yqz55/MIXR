@@ -18,7 +18,7 @@ pub fn demand_key() -> String {
 }
 
 #[cfg(windows)]
-pub use win::{Platform, platform, require_protected, user_sid};
+pub use win::{Platform, platform, process_sid, require_protected, user_sid};
 
 #[cfg(windows)]
 pub use win::capture_gdi;

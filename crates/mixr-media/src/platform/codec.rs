@@ -1,573 +1,629 @@
-//! Synchronous Media Foundation transforms. COM objects remain on the owner
-//! thread and are released before its apartment is uninitialized.
-use super::{Apartment, optional};
+//! A single Annex B codec path for both UDP and its reliable fallback.
+//! One worker owns each FFmpeg context, including its hardware references.
+mod ffi;
 use crate::{Frame, Op, invalid};
-use std::{io, mem::ManuallyDrop, ptr};
-use windows::{
-    Win32::{
-        Media::MediaFoundation::*,
-        System::{
-            Com::{CLSCTX_INPROC_SERVER, CoCreateInstance},
-            Variant::VARIANT,
-        },
-    },
-    core::{GUID, Interface, Type},
+use std::{
+    ffi::CStr,
+    io,
+    ptr::{self, null, null_mut},
+    slice,
+    sync::Once,
 };
 
 const MAX_PIXELS: u64 = 8192 * 4320;
+const LOW_DELAY: i32 = 1 << 19;
+const SLICE_THREADS: i32 = 2;
+const AGAIN: i32 = -11;
+const KEY: i32 = 1 << 18;
+const FAST_BILINEAR: i32 = 1;
+const BT709: i32 = 1;
+const BT2020: i32 = 9;
+const PQ: i32 = 16;
+pub(super) const PADDING: usize = 64;
 
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub struct Picture {
     pub width: u32,
     pub height: u32,
+    /// Tightly packed RGBA8 in SDR or R10G10B10A2 with BT.2020 PQ in HDR.
     pub rgba: Vec<u8>,
+    pub hdr: bool,
+}
+
+pub(super) fn size(w: u32, h: u32) -> io::Result<usize> {
+    if !(16..=16384).contains(&w)
+        || !(16..=16384).contains(&h)
+        || u64::from(w) * u64::from(h) > MAX_PIXELS
+    {
+        return Err(invalid("invalid video dimensions"));
+    }
+    Ok((w * h * 4) as usize)
 }
 
 pub(super) fn check_size(w: u32, h: u32) -> io::Result<()> {
-    if !(16..=16384).contains(&w)
-        || !(16..=16384).contains(&h)
-        || w as u64 * h as u64 > MAX_PIXELS
-        || (w | h) & 1 != 0
-    {
-        return Err(invalid("invalid video dimensions"));
+    size(w, h)?;
+    if (w | h) & 1 != 0 {
+        return Err(invalid("encoded dimensions must be even"));
     }
     Ok(())
 }
 
-struct Foundation {
-    _apartment: Apartment,
-    api: &'static optional::MediaFoundation,
+fn check(result: i32, description: &'static str) -> io::Result<()> {
+    if result < 0 {
+        return Err(io::Error::other(format!("{description} (FFmpeg {result})")));
+    }
+    Ok(())
 }
-impl Foundation {
-    fn start() -> io::Result<Self> {
-        let api = optional::media().ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::Unsupported,
-                "Windows Media Foundation 不可用，请使用 H.264 软件编解码或安装系统媒体功能。",
-            )
-        })?;
-        let com = Apartment::init()?;
-        unsafe { (api.startup)(MF_VERSION, MFSTARTUP_LITE) }
-            .ok()
-            .map_err(io::Error::other)?;
-        Ok(Self {
-            _apartment: com,
-            api,
-        })
-    }
 
-    fn media_type(&self, subtype: GUID) -> windows::core::Result<IMFMediaType> {
-        unsafe {
-            let mut raw = ptr::null_mut();
-            (self.api.create_type)(&mut raw).ok()?;
-            let kind = IMFMediaType::from_abi(raw)?;
-            kind.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
-            kind.SetGUID(&MF_MT_SUBTYPE, &subtype)?;
-            Ok(kind)
-        }
-    }
-
-    fn sample(&self, capacity: u32, alignment: u32) -> windows::core::Result<IMFSample> {
-        unsafe {
-            let mut raw = ptr::null_mut();
-            (self.api.create_sample)(&mut raw).ok()?;
-            let sample = IMFSample::from_abi(raw)?;
-            let mut raw = ptr::null_mut();
-            (self.api.create_buffer)(capacity, alignment.saturating_sub(1), &mut raw).ok()?;
-            let buffer = IMFMediaBuffer::from_abi(raw)?;
-            sample.AddBuffer(&buffer)?;
-            Ok(sample)
-        }
-    }
+fn pixel(name: &CStr) -> i32 {
+    unsafe { ffi::av_get_pix_fmt(name.as_ptr()) }
 }
-impl Drop for Foundation {
+
+struct Codec {
+    ctx: ffi::Context,
+    frame: ffi::Frame,
+    staging: ffi::Frame,
+    packet: ffi::Packet,
+    scaler: ffi::Sws,
+}
+
+impl Drop for Codec {
     fn drop(&mut self) {
+        // All five FFmpeg destructors accept null on partial initialization.
         unsafe {
-            let _ = (self.api.shutdown)();
+            ffi::sws_freeContext(self.scaler);
+            ffi::av_packet_free(&mut self.packet);
+            ffi::av_frame_free(&mut self.staging);
+            ffi::av_frame_free(&mut self.frame);
+            ffi::avcodec_free_context(&mut self.ctx);
         }
     }
 }
-fn dimensions(
-    kind: &IMFMediaType,
-    w: u32,
-    h: u32,
-    fps: u32,
-    hdr: bool,
-) -> windows::core::Result<()> {
-    unsafe {
-        kind.SetUINT64(&MF_MT_FRAME_SIZE, (w as u64) << 32 | h as u64)?;
-        kind.SetUINT64(&MF_MT_FRAME_RATE, (fps as u64) << 32 | 1)?;
-        kind.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, (1u64 << 32) | 1)?;
-        kind.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)?;
-        if hdr {
-            kind.SetUINT32(&MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT2020_10.0 as u32)?;
-            kind.SetUINT32(&MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT2020.0 as u32)?;
-            kind.SetUINT32(&MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_2084.0 as u32)?;
-        } else {
-            kind.SetUINT32(&MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709.0 as u32)?;
-        }
-        Ok(())
-    }
-}
-struct Transform {
-    inner: IMFTransform,
-    mf: Foundation,
-    duration: i64,
-    time: i64,
-    hdr: bool,
-}
 
-impl Transform {
-    fn new(class: &GUID, fps: u32, hdr: bool) -> io::Result<Self> {
-        let mf = Foundation::start()?;
-        let inner: IMFTransform = unsafe { CoCreateInstance(class, None, CLSCTX_INPROC_SERVER) }
-            .map_err(io::Error::other)?;
-        unsafe {
-            if let Ok(attrs) = inner.GetAttributes() {
-                let _ = attrs.SetUINT32(&MF_LOW_LATENCY, 1);
-            }
-            if let Ok(api) = inner.cast::<ICodecAPI>() {
-                let _ = api.SetValue(&CODECAPI_AVLowLatencyMode, &VARIANT::from(true));
-            }
+impl Codec {
+    fn new(codec: ffi::Codec) -> io::Result<Self> {
+        static INIT: Once = Once::new();
+        INIT.call_once(|| unsafe { ffi::av_log_set_level(-8) });
+        if codec.is_null() {
+            return Err(invalid("FFmpeg codec unavailable"));
         }
-        Ok(Self {
-            inner,
-            mf,
-            time: 0,
-            duration: 10_000_000 / i64::from(fps),
-            hdr,
-        })
-    }
-    fn start(&self) -> io::Result<()> {
-        unsafe {
-            self.inner
-                .ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0)
-                .map_err(io::Error::other)?;
-            self.inner
-                .ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0)
-                .map_err(io::Error::other)?;
-        }
-        Ok(())
-    }
-    fn push(&mut self, bytes: &[u8]) -> windows::core::Result<()> {
-        unsafe {
-            let input = self.mf.sample(bytes.len() as u32, 32)?;
-            let buffer = input.GetBufferByIndex(0)?;
-            let mut p = ptr::null_mut();
-            buffer.Lock(&mut p, None, None)?;
-            // Capacity was allocated above from the entire source slice.
-            ptr::copy_nonoverlapping(bytes.as_ptr(), p, bytes.len());
-            buffer.Unlock()?;
-            buffer.SetCurrentLength(bytes.len() as u32)?;
-            input.SetSampleTime(self.time)?;
-            input.SetSampleDuration(self.duration)?;
-            self.time += self.duration;
-            self.inner.ProcessInput(0, &input, 0)
-        }
-    }
-
-    fn select_output(&self) -> io::Result<()> {
-        unsafe {
-            let mut nv12 = None;
-            for i in 0..64 {
-                let Ok(ty) = self.inner.GetOutputAvailableType(0, i) else {
-                    break;
-                };
-                let subtype = ty.GetGUID(&MF_MT_SUBTYPE).ok();
-                if subtype == Some(MFVideoFormat_NV12)
-                    || (self.hdr && subtype == Some(MFVideoFormat_P010))
-                {
-                    let size = ty.GetUINT64(&MF_MT_FRAME_SIZE).map_err(io::Error::other)?;
-                    check_size((size >> 32) as u32, size as u32)?;
-                    if self.hdr && subtype == Some(MFVideoFormat_NV12) {
-                        nv12 = Some(ty);
-                        continue;
-                    }
-                    self.inner
-                        .SetOutputType(0, &ty, 0)
-                        .map_err(io::Error::other)?;
-                    return Ok(());
-                }
+        let this = unsafe {
+            Self {
+                ctx: ffi::avcodec_alloc_context3(codec),
+                frame: ffi::av_frame_alloc(),
+                staging: ffi::av_frame_alloc(),
+                packet: ffi::av_packet_alloc(),
+                scaler: null_mut(),
             }
-            if let Some(ty) = nv12 {
-                return self
-                    .inner
-                    .SetOutputType(0, &ty, 0)
-                    .map_err(io::Error::other);
-            }
-        }
-        Err(invalid("decoder does not support NV12"))
-    }
-
-    fn pull(&self, decoding: bool) -> io::Result<Option<(Vec<u8>, bool)>> {
-        let max = if decoding {
-            MAX_PIXELS as u32 * if self.hdr { 4 } else { 2 }
-        } else {
-            Op::Video.max_len() as u32
         };
-        for _ in 0..3 {
-            unsafe {
-                let info = self
-                    .inner
-                    .GetOutputStreamInfo(0)
-                    .map_err(io::Error::other)?;
-                if info.cbSize > max {
-                    return Err(invalid("oversized video sample"));
-                }
-                let output = if info.dwFlags & MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 as u32 == 0 {
-                    Some(
-                        self.mf
-                            .sample(info.cbSize.max(1), info.cbAlignment)
-                            .map_err(io::Error::other)?,
-                    )
-                } else {
-                    None
-                };
-                let mut out = [MFT_OUTPUT_DATA_BUFFER {
-                    pSample: ManuallyDrop::new(output),
-                    ..Default::default()
-                }];
-                let mut status = 0;
-                let result = self.inner.ProcessOutput(0, &mut out, &mut status);
-                // Both fields transfer ownership to us even on format changes.
-                let sample = ManuallyDrop::take(&mut out[0].pSample);
-                ManuallyDrop::drop(&mut out[0].pEvents);
-                match result {
-                    Err(e) if e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => return Ok(None),
-                    Err(e) if e.code() == MF_E_TRANSFORM_STREAM_CHANGE && decoding => {
-                        self.select_output()?;
-                        continue;
-                    }
-                    Err(e) => return Err(io::Error::other(e)),
-                    Ok(()) => {}
-                }
-                let Some(sample) = sample else {
-                    return Ok(None);
-                };
-                let buffer = sample
-                    .ConvertToContiguousBuffer()
-                    .map_err(io::Error::other)?;
-                let len = buffer.GetCurrentLength().map_err(io::Error::other)?;
-                if len == 0 || len > max {
-                    return Err(invalid("invalid output buffer size"));
-                }
-                let mut data = vec![0u8; len as usize];
-                let mut p = ptr::null_mut();
-                buffer.Lock(&mut p, None, None).map_err(io::Error::other)?;
-                ptr::copy_nonoverlapping(p, data.as_mut_ptr(), data.len());
-                buffer.Unlock().map_err(io::Error::other)?;
-                let key = sample.GetUINT32(&MFSampleExtension_CleanPoint).unwrap_or(0) != 0;
-                return Ok(Some((data, key)));
-            }
+        if this.ctx.is_null()
+            || this.frame.is_null()
+            || this.staging.is_null()
+            || this.packet.is_null()
+        {
+            return Err(io::Error::other("FFmpeg resource allocation failed"));
         }
-        Err(invalid("unstable decoder format"))
+        Ok(this)
+    }
+
+    fn open(&self, codec: ffi::Codec) -> io::Result<()> {
+        check(
+            unsafe { ffi::avcodec_open2(self.ctx, codec, null_mut()) },
+            "cannot open video codec",
+        )
+    }
+
+    fn scale(
+        &mut self,
+        src: (i32, i32, i32),
+        dst: (i32, i32, i32),
+        hdr: bool,
+        encode: bool,
+    ) -> io::Result<()> {
+        let (iw, ih, input) = src;
+        let (ow, oh, output) = dst;
+        if input < 0 || output < 0 {
+            return Err(invalid("unsupported pixel format"));
+        }
+        unsafe {
+            // sws_getCachedContext can release its input even on error.
+            self.scaler = ffi::sws_getCachedContext(
+                self.scaler,
+                iw,
+                ih,
+                input,
+                ow,
+                oh,
+                output,
+                FAST_BILINEAR,
+                null_mut(),
+                null_mut(),
+                null(),
+            );
+            if self.scaler.is_null() {
+                return Err(invalid("cannot create video scaler"));
+            }
+            let matrix = ffi::sws_getCoefficients(if hdr { BT2020 } else { BT709 });
+            if matrix.is_null() {
+                return Err(invalid("invalid colour matrix"));
+            }
+            check(
+                ffi::sws_setColorspaceDetails(
+                    self.scaler,
+                    matrix,
+                    encode as i32,
+                    matrix,
+                    (!encode) as i32,
+                    0,
+                    1 << 16,
+                    1 << 16,
+                ),
+                "cannot set video colour space",
+            )
+        }
     }
 }
 
-pub(super) struct Encoder {
-    transform: Transform,
-    width: u32,
-    height: u32,
+#[derive(Clone, Copy)]
+struct Format {
+    w: i32,
+    h: i32,
+    fps: i32,
+    kbps: i32,
+    hdr: bool,
+    full: bool,
 }
-pub(super) enum VideoEncoder {
-    System(Encoder),
-    Software(super::software::Software),
+
+#[derive(Clone, Copy, PartialEq)]
+enum Backend {
+    Nvenc,
+    Qsv,
+    Amf,
+    Software,
 }
+impl Backend {
+    fn name(self, hdr: bool) -> &'static CStr {
+        match (self, hdr) {
+            (Self::Nvenc, false) => c"h264_nvenc",
+            (Self::Nvenc, true) => c"hevc_nvenc",
+            (Self::Qsv, false) => c"h264_qsv",
+            (Self::Qsv, true) => c"hevc_qsv",
+            (Self::Amf, false) => c"h264_amf",
+            (Self::Amf, true) => c"hevc_amf",
+            (Self::Software, false) => c"libx264",
+            (Self::Software, true) => c"libx265",
+        }
+    }
+
+    fn options(self, hdr: bool) -> &'static [(&'static CStr, &'static CStr)] {
+        match self {
+            Self::Nvenc => &[
+                (c"preset", c"p2"),
+                (c"tune", c"ull"),
+                (c"zerolatency", c"1"),
+                (c"rc", c"cbr"),
+                (c"forced-idr", c"1"),
+                (c"delay", c"0"),
+            ],
+            Self::Qsv => &[
+                (c"forced_idr", c"1"),
+                (c"preset", c"veryfast"),
+                (c"async_depth", c"1"),
+                (c"look_ahead", c"0"),
+            ],
+            Self::Amf => &[
+                (c"forced_idr", c"1"),
+                (c"usage", c"ultralowlatency"),
+                (c"quality", c"speed"),
+                (c"rc", c"cbr"),
+            ],
+            Self::Software if hdr => &[
+                (c"forced-idr", c"1"),
+                (c"preset", c"ultrafast"),
+                (c"tune", c"zerolatency"),
+                (
+                    c"x265-params",
+                    c"log-level=error:pools=4:frame-threads=1:repeat-headers=1",
+                ),
+            ],
+            Self::Software => &[
+                (c"forced-idr", c"1"),
+                (c"preset", c"ultrafast"),
+                (c"tune", c"zerolatency"),
+                (
+                    c"x264-params",
+                    c"repeat-headers=1:scenecut=0:rc-lookahead=0",
+                ),
+            ],
+        }
+    }
+}
+
+pub(super) struct VideoEncoder {
+    ff: Codec,
+    cfg: Format,
+    hardware: bool,
+    pts: i64,
+    force: bool,
+    scratch: Vec<u8>,
+}
+
 impl VideoEncoder {
     pub fn new(w: u32, h: u32, fps: u32, kbps: u32, hdr: bool, full: bool) -> io::Result<Self> {
-        if !full && let Ok(transform) = Encoder::new(w, h, fps, kbps, hdr) {
-            return Ok(Self::System(transform));
-        }
-        Ok(Self::Software(super::software::Software::new(
-            w, h, fps, kbps, hdr, full,
-        )?))
-    }
-    pub fn encode(&mut self, data: &[u8]) -> io::Result<Option<Frame>> {
-        match self {
-            Self::System(codec) => codec.encode(data),
-            Self::Software(codec) => codec.encode(data).map(Some),
-        }
-    }
-}
-impl Encoder {
-    pub(super) fn new(w: u32, h: u32, fps: u32, kbps: u32, hdr: bool) -> io::Result<Self> {
         check_size(w, h)?;
         if !(1..=240).contains(&fps) || !(500..=500_000).contains(&kbps) {
             return Err(invalid("invalid encoder rate"));
         }
-        let (class, compressed, input, profile) = if hdr {
-            (
-                CMSH265EncoderMFT,
-                MFVideoFormat_HEVC,
-                MFVideoFormat_P010,
-                eAVEncH265VProfile_Main_420_10.0,
-            )
-        } else {
-            (
-                CLSID_MSH264EncoderMFT,
-                MFVideoFormat_H264,
-                MFVideoFormat_NV12,
-                eAVEncH264VProfile_Main.0,
-            )
+        let cfg = Format {
+            w: w as i32,
+            h: h as i32,
+            fps: fps as i32,
+            kbps: kbps as i32,
+            hdr,
+            full,
         };
-        let transform = Transform::new(&class, fps, hdr)?;
-        unsafe {
-            let encoded = transform
-                .mf
-                .media_type(compressed)
-                .map_err(io::Error::other)?;
-            dimensions(&encoded, w, h, fps, hdr).map_err(io::Error::other)?;
-            encoded
-                .SetUINT32(&MF_MT_AVG_BITRATE, kbps * 1000)
-                .map_err(io::Error::other)?;
-            encoded
-                .SetUINT32(&MF_MT_MPEG2_PROFILE, profile as u32)
-                .map_err(io::Error::other)?;
-            transform
-                .inner
-                .SetOutputType(0, &encoded, 0)
-                .map_err(io::Error::other)?;
-            let raw = transform.mf.media_type(input).map_err(io::Error::other)?;
-            dimensions(&raw, w, h, fps, hdr).map_err(io::Error::other)?;
-            transform
-                .inner
-                .SetInputType(0, &raw, 0)
-                .map_err(io::Error::other)?;
-            if let Ok(api) = transform.inner.cast::<ICodecAPI>() {
-                let _ = api.SetValue(&CODECAPI_AVEncMPVGOPSize, &VARIANT::from(fps * 2));
-                let _ = api.SetValue(&CODECAPI_AVEncMPVDefaultBPictureCount, &VARIANT::from(0u32));
+        for backend in [Backend::Nvenc, Backend::Qsv, Backend::Amf] {
+            if full && backend != Backend::Nvenc {
+                continue;
+            }
+            if let Ok(enc) = Self::open(cfg, backend) {
+                return Ok(enc);
             }
         }
-        transform.start()?;
+        Self::open(cfg, Backend::Software)
+    }
+
+    fn open(cfg: Format, backend: Backend) -> io::Result<Self> {
+        let Format {
+            w,
+            h,
+            fps,
+            kbps,
+            hdr,
+            full,
+        } = cfg;
+        let hardware = backend != Backend::Software;
+        let pix = pixel(match (full, hdr, hardware) {
+            (true, true, _) => c"yuv444p10le",
+            (true, false, _) => c"yuv444p",
+            (false, true, true) => c"p010le",
+            (false, true, false) => c"yuv420p10le",
+            (false, false, true) => c"nv12",
+            (false, false, false) => c"yuv420p",
+        });
+        if pix < 0 {
+            return Err(invalid("unsupported encoder pixel format"));
+        }
+        let rate = i64::from(kbps) * 1000;
+        let vbv = (rate * 3 / i64::from(fps)).max(65536) as i32;
+        let space = if hdr { BT2020 } else { BT709 };
+        let codec = unsafe { ffi::avcodec_find_encoder_by_name(backend.name(hdr).as_ptr()) };
+        let ff = Codec::new(codec)?;
+        unsafe {
+            ffi::mxav_encoder(
+                ff.ctx,
+                w,
+                h,
+                pix,
+                fps,
+                rate,
+                rate,
+                vbv,
+                fps * 2,
+                0,
+                if hardware { 1 } else { 4 },
+                LOW_DELAY,
+                1,
+                space,
+                space,
+                if hdr { PQ } else { BT709 },
+            );
+            let target = ffi::mxav_private(ff.ctx);
+            if !target.is_null() {
+                for (key, value) in backend.options(hdr) {
+                    // Vendor options differ between backend versions.
+                    ffi::av_opt_set(target, key.as_ptr(), value.as_ptr(), 0);
+                }
+            }
+            ff.open(codec)?;
+            ffi::mxav_frame_format(ff.frame, ff.ctx);
+            check(
+                ffi::av_frame_get_buffer(ff.frame, 32),
+                "cannot allocate encoder frame",
+            )?;
+        }
         Ok(Self {
-            transform,
-            width: w,
-            height: h,
+            ff,
+            cfg,
+            hardware,
+            pts: 0,
+            force: true,
+            scratch: vec![],
         })
     }
-    pub(super) fn encode(&mut self, planes: &[u8]) -> io::Result<Option<Frame>> {
-        let hdr = self.transform.hdr;
-        if planes.len() != self.width as usize * self.height as usize * 3 / if hdr { 1 } else { 2 }
-        {
-            return Err(invalid("wrong input stride"));
+
+    pub fn force_keyframe(&mut self) {
+        self.force = true;
+    }
+
+    pub fn encode(
+        &mut self,
+        data: &[u8],
+        source_width: u32,
+        source_height: u32,
+    ) -> io::Result<Option<Frame>> {
+        let n = size(source_width, source_height)?;
+        if data.len() < n {
+            return Err(invalid("truncated capture buffer"));
         }
-        self.transform.push(planes).map_err(io::Error::other)?;
-        Ok(self.transform.pull(false)?.map(|(data, key)| {
-            let idr = key
-                || data.windows(4).any(|n| {
-                    n[..3] == [0, 0, 1]
-                        && if hdr {
-                            matches!((n[3] >> 1) & 63, 16..=21)
-                        } else {
-                            n[3] & 31 == 5
-                        }
-                });
-            let format = if hdr { 0x0202_0000 } else { 0x0100_0000 };
-            Frame::new(Op::Video, format | ((idr as i32) << 18), 0, data)
-        }))
+        let send = |enc: &mut Self| enc.push(data, n, source_width as i32, source_height as i32);
+        match send(self) {
+            Err(_) if self.hardware => {
+                *self = Self::open(self.cfg, Backend::Software)?;
+                send(self)
+            }
+            result => result,
+        }
+    }
+
+    fn push(&mut self, data: &[u8], n: usize, iw: i32, ih: i32) -> io::Result<Option<Frame>> {
+        let Format {
+            w, h, hdr, full, ..
+        } = self.cfg;
+        let input = pixel(if hdr { c"x2bgr10le" } else { c"bgra" });
+        let ff = &mut self.ff;
+        // FFmpeg SIMD readers can access padding following the last row.
+        let pixels = if data.len() >= n + PADDING {
+            data
+        } else {
+            self.scratch.resize(n + PADDING, 0);
+            self.scratch[..n].copy_from_slice(&data[..n]);
+            &self.scratch
+        };
+        unsafe {
+            check(
+                ffi::av_frame_make_writable(ff.frame),
+                "cannot recycle encoder frame",
+            )?;
+            ff.scale(
+                (iw, ih, input),
+                (w, h, ffi::mxav_format(ff.frame)),
+                hdr,
+                true,
+            )?;
+            let mut src = [null(); 4];
+            src[0] = pixels.as_ptr();
+            let stride = [iw * 4, 0, 0, 0];
+            if ffi::sws_scale(
+                ff.scaler,
+                src.as_ptr(),
+                stride.as_ptr(),
+                0,
+                ih,
+                ffi::mxav_planes(ff.frame),
+                ffi::mxav_strides(ff.frame),
+            ) != h
+            {
+                return Err(invalid("capture colour conversion failed"));
+            }
+            ffi::mxav_timing(ff.frame, self.pts, self.force as i32);
+            self.pts += 1;
+            self.force = false;
+            ffi::av_packet_unref(ff.packet);
+            check(
+                ffi::avcodec_send_frame(ff.ctx, ff.frame),
+                "video encoding failed",
+            )?;
+            let result = ffi::avcodec_receive_packet(ff.ctx, ff.packet);
+            if result == AGAIN {
+                return Ok(None);
+            }
+            check(result, "cannot read encoded packet")?;
+            let n = ffi::mxav_size(ff.packet) as usize;
+            let data = ffi::mxav_data(ff.packet);
+            if n == 0 || n > Op::Video.max_len() || data.is_null() {
+                return Err(invalid("invalid encoded video packet"));
+            }
+            let codec = if hdr { 2 } else { 1 };
+            let descriptor = (codec << 24)
+                | ((full as i32) << 16)
+                | ((hdr as i32) << 17)
+                | (ffi::mxav_key(ff.packet) << 18);
+            Ok(Some(Frame::new(
+                Op::Video,
+                descriptor,
+                0,
+                slice::from_raw_parts(data, n).to_vec(),
+            )))
+        }
+    }
+}
+
+// Called by FFmpeg on the decoder thread. Prefer D3D11 when the device
+// exists, otherwise pick the first software format actually offered.
+unsafe extern "C" fn select_format(ctx: ffi::Context, mut formats: *const i32) -> i32 {
+    let d3d = pixel(c"d3d11");
+    let mut cpu = -1;
+    // FFmpeg terminates the list with AV_PIX_FMT_NONE.
+    unsafe {
+        while *formats != -1 {
+            let fmt = *formats;
+            if fmt == d3d && !(*ffi::mxav_device(ctx)).is_null() {
+                return fmt;
+            }
+            if cpu < 0 && ffi::mxav_is_hardware(fmt) == 0 {
+                cpu = fmt;
+            }
+            formats = formats.add(1);
+        }
+    }
+    cpu
+}
+
+struct Reader {
+    ff: Codec,
+    format: i32,
+    hardware: bool,
+}
+
+impl Reader {
+    fn open(format: i32, try_gpu: bool) -> io::Result<Self> {
+        let name = if format >> 24 == 2 { c"hevc" } else { c"h264" };
+        let codec = unsafe { ffi::avcodec_find_decoder_by_name(name.as_ptr()) };
+        let ff = Codec::new(codec)?;
+        unsafe {
+            ffi::mxav_decoder(
+                ff.ctx,
+                8192 * 4352,
+                4,
+                SLICE_THREADS,
+                LOW_DELAY,
+                select_format,
+            );
+            let hardware = try_gpu
+                && ffi::av_hwdevice_ctx_create(
+                    ffi::mxav_device(ff.ctx),
+                    ffi::av_hwdevice_find_type_by_name(c"d3d11va".as_ptr()),
+                    null(),
+                    null_mut(),
+                    0,
+                ) >= 0;
+            ff.open(codec)?;
+            Ok(Self {
+                ff,
+                format,
+                hardware,
+            })
+        }
+    }
+
+    fn pull(&mut self, data: &[u8]) -> io::Result<Option<Picture>> {
+        let ff = &mut self.ff;
+        let hdr = self.format & (1 << 17) != 0;
+        unsafe {
+            // av_new_packet pads its buffer for the H.264/HEVC bitstream reader.
+            ffi::av_packet_unref(ff.packet);
+            check(
+                ffi::av_new_packet(ff.packet, data.len() as i32),
+                "cannot allocate decoder packet",
+            )?;
+            ptr::copy_nonoverlapping(data.as_ptr(), ffi::mxav_data(ff.packet), data.len());
+            check(
+                ffi::avcodec_send_packet(ff.ctx, ff.packet),
+                "video decoding failed",
+            )?;
+            let result = ffi::avcodec_receive_frame(ff.ctx, ff.frame);
+            if result == AGAIN {
+                return Ok(None);
+            }
+            check(result, "cannot read decoded frame")?;
+            let w = ffi::mxav_width(ff.frame);
+            let h = ffi::mxav_height(ff.frame);
+            let len = size(w as u32, h as u32)?;
+            let src = if ffi::mxav_format(ff.frame) == pixel(c"d3d11") {
+                ffi::av_frame_unref(ff.staging);
+                check(
+                    ffi::av_hwframe_transfer_data(ff.staging, ff.frame, 0),
+                    "cannot read D3D11 frame",
+                )?;
+                ff.staging
+            } else {
+                ff.frame
+            };
+            // Device surfaces can be macroblock-aligned. Only display the
+            // actual frame rectangle; never read beyond the mapped extent.
+            if ffi::mxav_width(src) < w || ffi::mxav_height(src) < h {
+                return Err(invalid("truncated decoder surface"));
+            }
+            let pix = ffi::mxav_format(src);
+            if ffi::mxav_is_hardware(pix) != 0 {
+                return Err(invalid("invalid decoder surface"));
+            }
+            let output = pixel(if hdr { c"x2bgr10le" } else { c"rgba" });
+            ff.scale((w, h, pix), (w, h, output), hdr, false)?;
+            let pitch = (w * 4 + 63) & !63;
+            let mut rgba = vec![0; pitch as usize * h as usize + PADDING];
+            let mut dest = [null_mut(); 4];
+            dest[0] = rgba.as_mut_ptr();
+            let ds = [pitch, 0, 0, 0];
+            if ffi::sws_scale(
+                ff.scaler,
+                ffi::mxav_planes(src).cast(),
+                ffi::mxav_strides(src),
+                0,
+                h,
+                dest.as_ptr(),
+                ds.as_ptr(),
+            ) != h
+            {
+                return Err(invalid("decoded colour conversion failed"));
+            }
+            if pitch != w * 4 {
+                for y in 1..h as usize {
+                    let start = y * pitch as usize;
+                    let line = w as usize * 4;
+                    rgba.copy_within(start..start + line, y * line);
+                }
+            }
+            rgba.truncate(len);
+            Ok(Some(Picture {
+                width: w as u32,
+                height: h as u32,
+                rgba,
+                hdr,
+            }))
+        }
     }
 }
 
 #[derive(Default)]
 pub struct Decoder {
-    inner: Option<(i32, Transform)>,
-    software: Option<super::software::Reader>,
+    reader: Option<Reader>,
+    // Once a driver fails, recover at the next IDR in software.
+    software: bool,
 }
+
 impl Decoder {
     pub fn new() -> Self {
         Self::default()
     }
     pub fn decode(&mut self, frame: &Frame) -> io::Result<Option<Picture>> {
-        let codec = frame.a >> 24;
         if frame.op != Op::Video
-            || !matches!(codec, 1 | 2)
             || frame.data.is_empty()
             || frame.data.len() > Op::Video.max_len()
-            || frame.a & 0x00f8_0000 != 0
+            || !matches!(frame.a >> 24, 1 | 2)
+            || frame.a & 0x00f8_ffff != 0
+            || (frame.a >> 24 == 2) != (frame.a & (1 << 17) != 0)
         {
-            return Err(invalid("invalid video data"));
+            return Err(invalid("invalid video descriptor"));
         }
-        let hdr = frame.a & (1 << 17) != 0;
-        let flags = (frame.a >> 16) & 3;
-        if codec == 1
-            && (flags != 0
-                || self
-                    .software
-                    .as_ref()
-                    .is_some_and(|reader| reader.flags == flags))
-        {
-            self.inner = None;
-            if self
-                .software
-                .as_ref()
-                .is_none_or(|reader| reader.flags != flags)
-            {
-                self.software = Some(super::software::Reader::new(flags)?);
+        let format = frame.a & !KEY;
+        let key = frame.a & KEY != 0;
+        if self.reader.as_ref().is_none_or(|r| r.format != format) {
+            if !key {
+                return Err(invalid("expected a random access frame"));
             }
-            return self.software.as_mut().unwrap().decode(frame);
+            self.reader = None;
+            let gpu = !self.software && format & (1 << 16) == 0;
+            self.reader = Some(match Reader::open(format, gpu) {
+                Err(_) if gpu => Reader::open(format, false)?,
+                r => r?,
+            });
         }
-        self.software = None;
-        if self
-            .inner
-            .as_ref()
-            .is_none_or(|(c, t)| *c != codec || hdr != t.hdr)
-        {
-            let (class, subtype) = if codec == 1 {
-                (CLSID_MSH264DecoderMFT, MFVideoFormat_H264)
-            } else {
-                (CLSID_MSH265DecoderMFT, MFVideoFormat_HEVC)
-            };
-            let transform = match Transform::new(&class, 60, hdr) {
-                Ok(transform) => transform,
-                Err(_) if codec == 1 => {
-                    self.inner = None;
-                    self.software = Some(super::software::Reader::new(flags)?);
-                    return self.software.as_mut().unwrap().decode(frame);
+        let reader = self.reader.as_mut().unwrap();
+        match reader.pull(&frame.data) {
+            Err(error) if reader.hardware => {
+                self.software = true;
+                self.reader = None;
+                if !key {
+                    return Err(error);
                 }
-                Err(e) => return Err(e),
-            };
-            let compressed = transform.mf.media_type(subtype).map_err(io::Error::other)?;
-            unsafe { transform.inner.SetInputType(0, &compressed, 0) }.map_err(io::Error::other)?;
-            // The decoder learns dimensions from SPS/PPS. A stream change
-            // re-negotiates the output before the first decoded picture.
-            transform.select_output()?;
-            transform.start()?;
-            self.inner = Some((codec, transform));
-        }
-        let (_, transform) = self.inner.as_mut().unwrap();
-        transform.push(&frame.data).map_err(io::Error::other)?;
-        let Some((data, _)) = transform.pull(true)? else {
-            return Ok(None);
-        };
-        let (width, height, stride, visible, ten) = unsafe {
-            let ty = transform
-                .inner
-                .GetOutputCurrentType(0)
-                .map_err(io::Error::other)?;
-            let size = ty.GetUINT64(&MF_MT_FRAME_SIZE).map_err(io::Error::other)?;
-            // H.264 output is padded to whole macroblocks. MFVideoArea gives
-            // the original visible rectangle, not the NV12 plane stride.
-            let mut area = [0u8; 16];
-            let visible = [MF_MT_MINIMUM_DISPLAY_APERTURE, MF_MT_GEOMETRIC_APERTURE]
-                .iter()
-                .find_map(|attr| {
-                    ty.GetBlob(attr, &mut area, None).ok()?;
-                    let x = u16::from_le_bytes([area[2], area[3]]) as u32;
-                    let y = u16::from_le_bytes([area[6], area[7]]) as u32;
-                    let w = u32::from_le_bytes(area[8..12].try_into().ok()?);
-                    let h = u32::from_le_bytes(area[12..].try_into().ok()?);
-                    (w != 0
-                        && h != 0
-                        && x.checked_add(w)? <= (size >> 32) as u32
-                        && y.checked_add(h)? <= size as u32)
-                        .then_some((x, y, w, h))
-                });
-            let ten = ty.GetGUID(&MF_MT_SUBTYPE).ok() == Some(MFVideoFormat_P010);
-            let pitch = (((size >> 32) as u32 + 15) & !15) * if ten { 2 } else { 1 };
-            (
-                (size >> 32) as u32,
-                size as u32,
-                ty.GetUINT32(&MF_MT_DEFAULT_STRIDE).unwrap_or(pitch),
-                visible,
-                ten,
-            )
-        };
-        check_size(width, height)?;
-        let mut rgba = if hdr {
-            super::hdr::rgba(&data, width as usize, height as usize, stride as usize, ten)?
-        } else {
-            super::pixels::rgba(&data, width as usize, height as usize, stride as usize)?
-        };
-        if let Some((x, y, w, h)) = visible {
-            if width != w || height != h {
-                for row in 0..h {
-                    let start = (((row + y) * width + x) * 4) as usize;
-                    rgba.copy_within(start..start + (4 * w) as usize, (row * w * 4) as usize);
-                }
-                rgba.truncate((w * h * 4) as usize);
-                return Ok(Some(Picture {
-                    width: w,
-                    height: h,
-                    rgba,
-                }));
+                let mut cpu = Reader::open(format, false)?;
+                let picture = cpu.pull(&frame.data)?;
+                self.reader = Some(cpu);
+                Ok(picture)
             }
+            result => result,
         }
-        Ok(Some(Picture {
-            width,
-            height,
-            rgba,
-        }))
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn video_size_change_and_packet_validation() {
-        let mut rx = Decoder::new();
-        for frame in [
-            Frame::control(Op::Video, 0x0104_0000, 0),
-            Frame::new(Op::Audio, 0x0104_0000, 0, vec![0]),
-            Frame::new(Op::Video, 0x0304_0000, 0, vec![0]),
-        ] {
-            assert!(rx.decode(&frame).is_err());
-        }
-        for (w, h) in [(640, 360), (320, 240), (360, 640)] {
-            let mut tx = Encoder::new(w, h, 60, 4000, false).unwrap();
-            let picture = vec![128; (w * h * 3 / 2) as usize];
-            let mut visible = false;
-            for _ in 0..5 {
-                if let Some(encoded) = tx.encode(&picture).unwrap()
-                    && let Some(image) = rx.decode(&encoded).unwrap()
-                {
-                    visible |= (image.width, image.height) == (w, h);
-                }
-            }
-            assert!(visible, "decoder failed to switch to {w}x{h}");
-        }
-    }
-    #[test]
-    #[ignore = "requires installed HEVC Main10 encoder and decoder"]
-    fn hevc_system_roundtrip() {
-        let mut tx = Encoder::new(640, 360, 60, 4000, true).unwrap();
-        let mut rx = Decoder::new();
-        let picture =
-            super::super::hdr::p010(&0x3c00u16.to_le_bytes().repeat(640 * 360 * 4), 640, 360);
-        let mut visible = 0;
-        for _ in 0..12 {
-            if let Some(frame) = tx.encode(&picture).unwrap()
-                && let Some(image) = rx.decode(&frame).unwrap()
-            {
-                assert_eq!((image.width, image.height), (640, 360));
-                assert!(image.rgba[0] > 180);
-                visible += 1;
-            }
-        }
-        assert!(visible >= 8);
-    }
-    #[test]
-    fn h264_system_roundtrip() {
-        let (w, h) = (640u32, 360u32);
-        let mut tx = Encoder::new(w, h, 60, 4000, false).unwrap();
-        let mut rx = Decoder::new();
-        let mut pixels = vec![128; w as usize * h as usize * 3 / 2];
-        let mut count = 0;
-        for number in 0..12 {
-            pixels[..(w * h) as usize].fill(65 + number * 8);
-            if let Some(frame) = tx.encode(&pixels).unwrap() {
-                if number == 0 {
-                    assert_ne!(frame.a & (1 << 18), 0);
-                }
-                if let Some(image) = rx.decode(&frame).unwrap() {
-                    assert_eq!((image.width, image.height), (w, h));
-                    assert_eq!(image.rgba.len(), (w * h * 4) as usize);
-                    let expected = (65 + count * 8 - 16) * 255 / 219;
-                    assert!((image.rgba[0] as i32 - expected).abs() < 10);
-                    count += 1;
-                }
-            }
-        }
-        assert!(count >= 8, "decoded {count} samples");
     }
 }

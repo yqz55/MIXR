@@ -3,11 +3,16 @@ use anyhow::{Context, Result, bail, ensure};
 use base64::prelude::*;
 use std::time::{Duration, Instant};
 
+mod extensions;
+pub(crate) use extensions::AdditionalOutput;
+use extensions::Extension;
+
 #[derive(Clone)]
 pub(crate) struct Inventory {
     pub outputs: Vec<VirtualChoice>,
     pub preferred: String,
     pub can_create: bool,
+    pub capture_pinned: bool,
     pub count: usize,
 }
 impl Inventory {
@@ -51,7 +56,7 @@ impl Inventory {
         Ok(QuickOffer {
             output: selected.output.clone(),
             modes: selected.modes.clone(),
-            display_count: self.count,
+            display_count: if self.capture_pinned { 0 } else { self.count },
             before: active
                 .map(|l| l.before.clone())
                 .unwrap_or_else(|| selected.modes[0].clone()),
@@ -71,12 +76,27 @@ impl Inventory {
 /// All effects are serialized by the owner of Server. The backend keeps the
 /// *initial* rollback point across every mode adjustment and commit failure.
 pub(crate) trait Backend: Send {
-    fn inspect(&self, stream: bool) -> Result<Inventory>;
+    fn inspect(&self) -> Result<Inventory>;
+    /// Resolve the stream's EnumDisplayMonitors index, not the position in QueryDisplayConfig.
+    fn capture_output(&self, index: usize) -> Result<String>;
+    fn read_scale(&self, plan: &ScreenPlan) -> Result<ScreenScale>;
     fn apply(&mut self, lease: &Lease, live: bool) -> Result<String>;
     fn scale(&mut self, lease: &Lease, change: Option<&ScaleRequest>) -> Result<ScreenScale>;
     fn permitted(&self, lease: &Lease) -> bool;
     fn pulse(&mut self) -> bool;
     fn restore(&mut self) -> Result<bool>;
+    fn extend(
+        &self,
+        fingerprint: &str,
+        token: &str,
+        request: &ExtendRequest,
+    ) -> Result<Box<dyn AdditionalOutput>>;
+}
+
+fn new_token() -> Result<String> {
+    let mut random = [0u8; 32];
+    getrandom::fill(&mut random).map_err(|e| anyhow::anyhow!("无法获取随机数 {e}"))?;
+    Ok(BASE64_STANDARD.encode(random))
 }
 
 pub(crate) struct Lease {
@@ -84,8 +104,8 @@ pub(crate) struct Lease {
     pub fingerprint: String,
     pub token: String,
     pub plan: ScreenPlan,
-    pub stream: bool,
     pub in_place: bool,
+    pub scale_only: bool,
     adjustable: bool,
     pub original: String,
     before: String,
@@ -116,6 +136,7 @@ pub struct Server {
     host: Box<dyn Backend>,
     pending: Option<Lease>,
     active: Option<Lease>,
+    extensions: Vec<Extension>,
     restoring: bool,
     pub last_error: Option<String>,
 }
@@ -131,22 +152,27 @@ impl Server {
             host,
             pending: None,
             active: None,
+            extensions: Vec::new(),
             restoring: false,
             last_error: None,
         }
     }
     pub fn busy(&self) -> bool {
-        self.active.is_some() || self.pending.is_some() || self.restoring
+        self.active.is_some() || self.pending.is_some() || self.restoring || self.has_extensions()
     }
     pub fn owner(&self) -> Option<(&str, &str)> {
         self.active
             .as_ref()
             .or(self.pending.as_ref())
             .map(|l| (l.address.as_str(), l.fingerprint.as_str()))
+            .or_else(|| self.extensions.first().map(Extension::owner))
     }
     /// Call alongside tick when media liveness is available. Brief decoder
     /// handoffs are not disconnects. Roster revocation should use release().
     pub fn observe_media(&mut self, connected: bool) {
+        for e in &mut self.extensions {
+            e.observe_media(connected);
+        }
         if let Some(l) = &mut self.active {
             if connected || !l.confirmed || self.pending.is_some() {
                 l.lost = None;
@@ -157,6 +183,7 @@ impl Server {
     }
     pub fn tick(&mut self) {
         let now = Instant::now();
+        self.extensions.retain_mut(|e| e.pulse(now));
         if self.pending.as_ref().is_some_and(|l| now >= l.deadline) {
             self.pending = None;
         }
@@ -168,12 +195,16 @@ impl Server {
                     || !self.host.pulse()
             })
         {
-            if let Err(e) = self.release() {
+            if let Err(e) = self.release_primary() {
                 self.last_error = Some(e.to_string());
             }
         }
     }
     pub fn release(&mut self) -> Result<String> {
+        self.extensions.clear();
+        self.release_primary()
+    }
+    pub fn release_primary(&mut self) -> Result<String> {
         self.pending = None;
         if self.active.take().is_some() || self.restoring {
             self.restoring = true;
@@ -204,11 +235,12 @@ impl Server {
             "无效的显示请求"
         );
         if action == "super-end" {
+            self.extensions.retain(|e| !e.owns(ip, fp, data));
             if self.pending.as_ref().is_some_and(|l| l.owns(ip, fp, data)) {
                 self.pending = None;
             }
             if self.active.as_ref().is_some_and(|l| l.owns(ip, fp, data)) {
-                return self.release();
+                return self.release_primary();
             }
             return Ok("ok".into());
         }
@@ -216,10 +248,19 @@ impl Server {
             can_control && !self.restoring,
             "没有可控制的活动视频会话，或显示恢复仍在进行"
         );
+        if action == "super-extend" {
+            return self.extend(ip, fp, data);
+        }
+        if self.has_extensions() {
+            ensure!(self.owner() == Some((ip, fp)), "显示器已由其他设备使用");
+            if let Some(reply) = self.extension_command(ip, fp, action, data)? {
+                return Ok(reply);
+            }
+        }
         match action {
             "super-list" | "super-modes" => {
                 ensure!(self.active.is_none(), "已有活动超级屏");
-                let view = self.host.inspect(false)?;
+                let view = self.host.inspect()?;
                 if action == "super-modes" {
                     return Ok(serde_json::to_string(&view.find(data)?.modes)?);
                 }
@@ -233,17 +274,35 @@ impl Server {
                 )?)
             }
             "super-choices" => {
-                ensure!(
-                    matches!(data.as_bytes().first(), Some(b's' | b'd')) && data.len() <= 45,
-                    "屏幕请求格式无效"
-                );
                 let active = self.active.as_ref();
-                if let Some(l) = active {
-                    l.check(ip, fp, &data[1..])?;
+                let selection = if let Some(l) = active {
+                    l.check(ip, fp, data)?;
+                    None
+                } else if let Some(index) = data.strip_prefix("display:") {
+                    let index = index.parse::<usize>()?;
+                    ensure!(index < 128, "显示器编号无效");
+                    Some(index)
                 } else {
-                    ensure!(data.len() == 1, "超级屏已结束");
+                    ensure!(data.is_empty(), "超级屏已结束");
+                    None
+                };
+                let mut inventory = self.host.inspect()?;
+                if let Some(index) = selection
+                    && !inventory.capture_pinned
+                {
+                    ensure!(index < inventory.count, "显示器列表已变化");
+                    let id = self.host.capture_output(index)?;
+                    inventory.find(&id)?;
+                    inventory.preferred = id;
                 }
-                let mut offer = self.host.inspect(data.starts_with('s'))?.choices(active)?;
+                let mut offer = inventory.choices(active)?;
+                if self.has_extensions() {
+                    // Secondary captures own their output. Do not offer an
+                    // exclusive projection or an index switch behind their backs.
+                    offer.alternatives = None;
+                    offer.guidance = None;
+                    offer.display_count = 0;
+                }
                 if let Some(l) = active {
                     if l.adjustable && self.host.permitted(l) {
                         match self.host.scale(l, None) {
@@ -253,6 +312,16 @@ impl Server {
                     } else {
                         offer.scale_issue = Some("denied".into());
                     }
+                } else if !offer.output.approved || offer.output.temporary {
+                    offer.scale_issue = Some("denied".into());
+                } else {
+                    // Reading does not acquire a lease or mutate the host. The
+                    // first write still requires a grant for this exact mode.
+                    let plan = ScreenPlan::parse(&offer.output.id, &offer.before)?;
+                    match self.host.read_scale(&plan) {
+                        Ok(scale) => offer.windows_scale = Some(scale),
+                        Err(_) => offer.scale_issue = Some("unsupported".into()),
+                    }
                 }
                 Ok(serde_json::to_string(&offer)?)
             }
@@ -260,24 +329,31 @@ impl Server {
                 let l = self.active.as_mut().context("超级屏已结束")?;
                 l.check(ip, fp, data)?;
                 if !self.host.permitted(l) {
-                    self.release()?;
+                    self.release_primary()?;
                     bail!("显示许可或输出已变化");
                 }
                 if action != "super-capture" {
                     l.renew(action == "super-swap");
                 } else {
                     ensure!(
-                        self.host.inspect(true)?.preferred == l.plan.id,
-                        "串流固定了其他显示器"
+                        self.host.inspect()?.preferred == l.plan.id,
+                        "主机固定了其他显示器"
                     );
                 }
                 Ok("ok".into())
             }
-            "super-reserve" | "super-quick" | "super-direct" => self.reserve(ip, fp, action, data),
+            "super-reserve" | "super-quick" | "super-direct" | "super-scale" => {
+                self.reserve(ip, fp, action, data)
+            }
             "super-commit" | "super-live" => {
                 let live = action == "super-live";
                 let lease = self.pending.as_ref().context("没有待提交的超级屏")?;
                 lease.check(ip, fp, data)?;
+                ensure!(
+                    live || !self.has_extensions(),
+                    "多屏串流期间不能切换独占显示模式"
+                );
+                ensure!(!lease.scale_only || live, "缩放不能切换显示器");
                 if live {
                     ensure!(lease.in_place, "该输出需要重新建立画面");
                 }
@@ -299,7 +375,7 @@ impl Server {
                 lease.renew(!live);
                 self.active = Some(lease);
                 if result.is_err() {
-                    self.release()?;
+                    self.release_primary()?;
                 }
                 result
             }
@@ -328,21 +404,17 @@ impl Server {
     fn reserve(&mut self, ip: &str, fp: &str, action: &str, data: &str) -> Result<String> {
         ensure!(self.pending.is_none(), "已有待提交的请求");
         let adjustable = action != "super-reserve";
-        let QuickChange {
-            plan,
-            stream,
-            previous,
-        } = if adjustable {
+        let QuickChange { plan, previous } = if adjustable {
             serde_json::from_str(data)?
         } else {
             QuickChange {
                 plan: serde_json::from_str(data)?,
-                stream: false,
                 previous: None,
             }
         };
         plan.size()?;
         let previous = previous.filter(|s| !s.is_empty());
+        let multiple = self.has_extensions();
         let parent = self.active.as_mut();
         if let Some(l) = parent.as_deref() {
             l.check(ip, fp, previous.as_deref().context("缺少上一次授权")?)?;
@@ -353,9 +425,13 @@ impl Server {
         } else {
             ensure!(previous.is_none(), "上一次授权已结束");
         }
-        let inventory = self.host.inspect(stream)?;
+        let inventory = self.host.inspect()?;
         let original = inventory.find(&inventory.preferred)?;
         let demand = plan.id == demand_key() && parent.is_none();
+        ensure!(
+            !multiple || (!demand && !self.extensions.iter().any(|e| e.output_id() == plan.id)),
+            "请先关闭扩展屏，再切换独占显示模式"
+        );
         if demand {
             ensure!(
                 action == "super-direct"
@@ -373,15 +449,18 @@ impl Server {
                 "未授权或不可用的显示模式"
             );
         }
-        let in_place = adjustable
-            && !stream
-            && !demand
-            && inventory.count == 1
-            && plan.id == inventory.preferred
-            && parent.as_ref().is_none_or(|p| p.in_place);
-        let mut random = [0u8; 32];
-        getrandom::fill(&mut random).map_err(|e| anyhow::anyhow!("无法获取随机数 {e}"))?;
-        let token = BASE64_STANDARD.encode(random);
+        let in_place = adjustable && !demand && parent.as_ref().is_none_or(|p| p.in_place);
+        ensure!(!multiple || in_place, "多屏串流期间不能切换独占显示模式");
+        let scale_only = action == "super-scale";
+        if scale_only {
+            ensure!(
+                parent.is_none()
+                    && in_place
+                    && inventory.find(&plan.id)?.modes.first() == Some(&plan.mode()),
+                "被控端显示模式已变化，请重新选择缩放"
+            );
+        }
+        let token = new_token()?;
         let response = if adjustable {
             serde_json::to_string(&QuickGrant {
                 token: token.clone(),
@@ -393,10 +472,13 @@ impl Server {
         let restore_before = parent
             .as_ref()
             .map_or(plan.id != inventory.preferred, |l| l.restore_before);
-        let before = parent
-            .as_ref()
-            .map(|l| l.before.clone())
-            .unwrap_or_else(|| original.modes[0].clone());
+        let before = if let Some(l) = &parent {
+            l.before.clone()
+        } else if in_place {
+            inventory.find(&plan.id)?.modes[0].clone()
+        } else {
+            original.modes[0].clone()
+        };
         if let Some(l) = parent {
             l.renew(true);
         }
@@ -405,8 +487,8 @@ impl Server {
             fingerprint: fp.into(),
             token,
             plan,
-            stream,
             in_place,
+            scale_only,
             adjustable,
             original: inventory.preferred,
             before,

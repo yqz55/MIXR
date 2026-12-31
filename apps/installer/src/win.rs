@@ -51,6 +51,9 @@ pub const CURRENT: Id = 40;
 pub const INTRO: Id = 41;
 pub const HELP: Id = 42;
 pub const ERROR_TEXT: Id = 43;
+pub const NEW_DEVICE: Id = 44;
+pub const NOTICE: Id = 45;
+pub const SECTION: Id = 46;
 const COMMAND: u32 = WM_APP + 2;
 pub enum Event {
     Command(Id, u32),
@@ -325,7 +328,7 @@ impl Ui {
         let face = if english { &self.en } else { &self.zh };
         for id in [TITLE, SUB, NOTE, NEXT, BACK, CANCEL]
             .into_iter()
-            .chain(INFO..=ERROR_TEXT)
+            .chain(INFO..=SECTION)
         {
             let font = match id {
                 TITLE => face.heading,
@@ -369,10 +372,16 @@ impl Ui {
         self.add(ACCESS, w!("BUTTON"), check, [28, 201, 524, 25])?;
         self.add(DISPLAY, w!("BUTTON"), check, [28, 232, 524, 25])?;
         self.add(TIP, w!("STATIC"), text, [28, 265, 524, 53])?;
-        self.add(SUMMARY, w!("EDIT"), memo, [28, 97, 524, 216])?;
+        self.add(
+            SECTION,
+            w!("COMBOBOX"),
+            normal | CBS_DROPDOWNLIST as u32 | WS_VSCROLL,
+            [28, 90, 524, 160],
+        )?;
+        self.add(SUMMARY, w!("EDIT"), memo, [28, 120, 524, 193])?;
         self.add(BAR, PROGRESS_CLASSW, 0, [28, 148, 524, 21])?;
         self.add(REPORT, w!("EDIT"), memo, [28, 184, 524, 128])?;
-        self.add(LAUNCH, w!("BUTTON"), check, [28, 215, 524, 26])?;
+        self.add(LAUNCH, w!("BUTTON"), check, [28, 218, 524, 26])?;
         for (id, y) in [(RESTART, 155), (REVOKE, 199), (REMOVE_OLD, 243)] {
             self.add(id, w!("BUTTON"), normal, [28, y, 350, 34])?;
         }
@@ -391,6 +400,8 @@ impl Ui {
         )?;
         self.add(SELECT, w!("BUTTON"), normal, [28, 289, 230, 29])?;
         self.add(ERROR_TEXT, w!("STATIC"), text, [28, 318, 524, 34])?;
+        self.add(NOTICE, w!("STATIC"), text, [28, 166, 524, 52])?;
+        self.add(NEW_DEVICE, w!("BUTTON"), check, [28, 224, 524, 28])?;
         self.add(BACK, w!("BUTTON"), normal, [244, 369, 98, 29])?;
         self.add(
             NEXT,
@@ -421,8 +432,8 @@ impl Ui {
     pub fn send(&self, id: Id, msg: u32, wp: usize, lp: isize) -> isize {
         unsafe { SendMessageW(self.control(id), msg, wp, lp) }
     }
-    pub fn add_string(&self, id: Id, msg: u32, value: &str) {
-        self.send(id, msg, 0, wide(value).as_ptr() as _);
+    pub fn add_string(&self, id: Id, msg: u32, value: &str) -> isize {
+        self.send(id, msg, 0, wide(value).as_ptr() as _)
     }
     pub fn text(&self, id: Id, value: &str) {
         unsafe {
@@ -469,7 +480,7 @@ impl Ui {
         for id in TITLE..=NOTE {
             self.visible(id, true);
         }
-        for id in INFO..=ERROR_TEXT {
+        for id in INFO..=SECTION {
             self.visible(id, id == ERROR_TEXT || ids.contains(&id));
         }
         self.visible(BACK, true);

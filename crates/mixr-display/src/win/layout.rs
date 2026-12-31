@@ -5,6 +5,40 @@ use windows_sys::Win32::{Devices::Display::*, Foundation::*, Graphics::Gdi::*};
 type PathInfo = DISPLAYCONFIG_PATH_INFO;
 type Mode = DISPLAYCONFIG_MODE_INFO;
 
+/// Keep this enumeration in the same order as mixr_media::monitors.
+pub(super) fn capture_names() -> Result<Vec<String>> {
+    unsafe extern "system" fn visit(monitor: HMONITOR, _: HDC, _: *mut RECT, data: LPARAM) -> i32 {
+        let mut info = MONITORINFOEXW::default();
+        info.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
+        if unsafe { GetMonitorInfoW(monitor, &raw mut info.monitorInfo) } != 0 {
+            let list = unsafe { &mut *(data as *mut Vec<String>) };
+            if list.len() < 128 {
+                list.push(text(&info.szDevice));
+            }
+        }
+        1
+    }
+    let mut names = Vec::<String>::new();
+    ensure!(
+        unsafe {
+            EnumDisplayMonitors(
+                null_mut(),
+                std::ptr::null(),
+                Some(visit),
+                (&raw mut names) as LPARAM,
+            )
+        } != 0,
+        "无法读取采集显示器"
+    );
+    Ok(names)
+}
+pub(super) fn capture_name(index: usize) -> Result<String> {
+    capture_names()?
+        .get(index)
+        .cloned()
+        .context("采集显示器已变化")
+}
+
 #[derive(Clone)]
 pub(super) struct Output {
     pub id: String,
@@ -266,6 +300,74 @@ impl Layout {
         );
         Ok(&self.outputs[0])
     }
+    /// Never change a cloned source. One GDI desktop must map unambiguously
+    /// to one current target with a persistent monitor path.
+    pub fn independent(&self, id: &str) -> Result<&Output> {
+        ensure!(self.paths.len() == self.outputs.len(), "显示布局尚未稳定");
+        let o = self
+            .outputs
+            .iter()
+            .find(|o| o.id == id)
+            .context("显示器已断开")?;
+        ensure!(
+            !o.path.is_empty()
+                && self
+                    .outputs
+                    .iter()
+                    .filter(|v| v.id == id || v.gdi.eq_ignore_ascii_case(&o.gdi))
+                    .count()
+                    == 1,
+            "无法确认独立扩展显示器"
+        );
+        Ok(o)
+    }
+    pub fn verified_output(&self, p: &ScreenPlan) -> Result<&Output> {
+        let o = self.independent(&p.id)?;
+        ensure!(o.matches(p), "Windows 没有确认所选显示模式");
+        Ok(o)
+    }
+    /// The IDD may validate additional sizes at its preferred refresh rate
+    /// even when they are absent from EnumDisplaySettings. Keep every other
+    /// path in the candidate passed to SDC_VALIDATE and SDC_APPLY.
+    pub(super) fn virtual_mode(&self, plan: &ScreenPlan) -> Result<Self> {
+        let o = self.independent(&plan.id)?;
+        ensure!(
+            plan.rate == 0 && SIZES.contains(&plan.resolution.as_str()),
+            "未验证的虚拟屏尺寸"
+        );
+        let (w, h) = plan.size()?;
+        let mut config = self.clone();
+        let index = self.outputs.iter().position(|v| v.id == o.id).unwrap();
+        let path = &mut config.paths[index];
+        let mode = config
+            .modes
+            .get_mut(unsafe { path.sourceInfo.Anonymous.modeInfoIdx } as usize)
+            .context("无法确认显示源")?;
+        ensure!(
+            mode.infoType == DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE,
+            "无效的显示源"
+        );
+        let mut source = unsafe { mode.Anonymous.sourceMode };
+        source.width = w;
+        source.height = h;
+        mode.Anonymous.sourceMode = source;
+        path.targetInfo.Anonymous.modeInfoIdx = u32::MAX;
+        path.targetInfo.refreshRate = Default::default();
+        path.targetInfo.scanLineOrdering = 0;
+        config.set(true)?;
+        Ok(config)
+    }
+    pub(super) fn same_neighbors(&self, next: &Layout, target: &str) -> bool {
+        self.outputs.iter().filter(|o| o.id != target).all(|o| {
+            next.outputs.iter().any(|v| {
+                o.id == v.id
+                    && o.gdi.eq_ignore_ascii_case(&v.gdi)
+                    && (o.w, o.h) == (v.w, v.h)
+                    && o.rate.abs_diff(v.rate) <= 1
+                    && o.primary() == v.primary()
+            })
+        })
+    }
     pub fn same(&self, other: &Self) -> bool {
         self.paths.len() == other.paths.len()
             && self.outputs.len() == other.outputs.len()
@@ -385,6 +487,103 @@ pub fn owned(path: &str, panel: &str) -> bool {
             r"\\?\{}#{{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}}",
             panel.replace('\\', "#")
         ))
+}
+
+/// Change just the selected GDI device. Do not reapply a snapshot captured
+/// before another tab was opened, since doing so would disable that output.
+pub(super) fn resize(state: &Layout, plan: &ScreenPlan) -> Result<()> {
+    let o = state.independent(&plan.id)?;
+    if o.matches(plan) {
+        return Ok(());
+    }
+    ensure!(state.same(&Layout::read()?), "显示布局已变化");
+    if plan.rate == 0 {
+        state.virtual_mode(plan)?.set(false)?;
+    } else {
+        change_gdi(o, plan)?;
+    }
+    for _ in 0..10 {
+        if let Ok(next) = Layout::read()
+            && state.outputs.len() == next.outputs.len()
+            && state.same_neighbors(&next, &plan.id)
+            && next.verified_output(plan).is_ok()
+        {
+            return Ok(());
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    // Roll back only our own change. A device added during the call is
+    // outside this lease and must not be disconnected by a stale snapshot.
+    if let Ok(next) = Layout::read()
+        && let Ok(current) = next.independent(&o.id)
+        && current.matches(plan)
+    {
+        change_gdi(current, &ScreenPlan::parse(&o.id, &o.mode())?)?;
+    }
+    bail!("更改显示模式时其他显示器已变化，请重新选择")
+}
+
+pub(super) fn restore_output(original: &ScreenPlan, applied: &ScreenPlan) -> Result<()> {
+    if original != applied {
+        let now = Layout::read()?;
+        // A local user may have unplugged or reconfigured this screen.
+        if now.verified_output(applied).is_ok() {
+            resize(&now, original)?;
+        }
+    }
+    Ok(())
+}
+
+/// Windows can leave a newly plugged monitor dormant. Append exactly the
+/// broker-verified route, preserving all the existing source/target pairs.
+pub(super) fn activate(state: &Layout, panel: &str, resolution: &str) -> Result<()> {
+    let (route, path) = Layout::query(true)?
+        .paths
+        .into_iter()
+        .filter(|r| r.flags & 1 == 0 && r.targetInfo.targetAvailable != 0)
+        .find_map(|r| {
+            target(&r)
+                .filter(|(path, _)| owned(path, panel))
+                .map(|(path, _)| (r, path))
+        })
+        .context("找不到已授权的待机虚拟屏")?;
+    let id = digest(path.to_uppercase());
+    ensure!(!state.outputs.iter().any(|o| o.id == id), "显示器已在使用");
+    let right = state
+        .outputs
+        .iter()
+        .max_by_key(|o| i64::from(o.position.0) + i64::from(o.w))
+        .context("无法确认原始显示器")?;
+    let x = right
+        .position
+        .0
+        .checked_add(right.w as i32)
+        .context("显示坐标超出范围")?;
+    let candidate = |size: &str| -> Result<_> {
+        ensure!(SIZES.contains(&size), "不支持的虚拟屏尺寸");
+        let plan = ScreenPlan::parse(&id, &format!("{size}@0"))?;
+        let mut extra = single(route, &plan, true)?;
+        let mut config = state.clone();
+        extra.paths[0].sourceInfo.Anonymous.modeInfoIdx = config.modes.len() as u32;
+        extra.modes[0].Anonymous.sourceMode.position = POINTL {
+            x,
+            y: right.position.1,
+        };
+        config.paths.extend(extra.paths);
+        config.modes.extend(extra.modes);
+        config.set(true)?;
+        Ok((plan, config))
+    };
+    let (plan, config) = candidate(resolution).or_else(|_| candidate("1920x1080"))?;
+    ensure!(state.same(&Layout::read()?), "显示布局已变化");
+    config.set(false)?;
+    let next = Layout::read()?;
+    ensure!(
+        next.paths.len() == state.paths.len() + 1 && state.same_neighbors(&next, &id),
+        "未能保留原有显示器"
+    );
+    next.verified_output(&plan)?;
+    Ok(())
 }
 pub(super) fn project(
     state: &Layout,
